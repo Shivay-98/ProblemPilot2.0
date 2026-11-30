@@ -4742,10 +4742,14 @@ CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8030"]
         safe_py_title = json.dumps(clean_title)
 
         # Build custom schema from blueprint
+        import re as _re
         db_reqs = blueprint.get("database_requirements", {})
         tables = db_reqs.get("tables", blueprint.get("database_schema", []))
-        table_name = tables[0].get("table", "records") if tables else "records"
-        entity_name = table_name[:-1] if table_name.endswith("s") else table_name
+        raw_table = tables[0].get("table", "records") if tables else "records"
+        table_name = _re.sub(r"[^a-zA-Z0-9_]", "_", str(raw_table or "records")).strip("_").lower() or "records"
+        if table_name[0].isdigit():
+            table_name = f"t_{table_name}"
+        entity_name = table_name[:-1] if len(table_name) > 2 and table_name.endswith("s") else table_name
 
         # Extract research intelligence if present
         intel = blueprint.get("research_intelligence", {})

@@ -11,6 +11,7 @@ from pathlib import Path
 import httpx
 from httpx import AsyncClient, ASGITransport
 
+from sqlalchemy import select
 from backend.main import app
 from backend.database import AsyncSessionLocal
 from backend.models.user import User
@@ -20,11 +21,41 @@ from backend.services.workspace_builder import WorkspaceBuilder
 
 
 async def _ensure_test_users():
+    # Ensure no orphaned processes from prior tests block quota checks
+    for proc in list(execution_engine.get_active_processes_for_user("user-p13-alpha")):
+        execution_engine.stop_project(proc.project_id, "user-p13-alpha")
+
     async with AsyncSessionLocal() as db:
-        u_a = User(id="user-p13-alpha", email="alpha_p13@example.com", username="alpha_p13", hashed_password="pw-pre-hashed", operating_mode="autonomous", is_active=True)
-        u_b = User(id="user-p13-beta", email="beta_p13@example.com", username="beta_p13", hashed_password="pw-pre-hashed", operating_mode="autonomous", is_active=True)
-        db.add(u_a)
-        db.add(u_b)
+        res_a = await db.execute(select(User).where(User.id == "user-p13-alpha"))
+        u_a = res_a.scalar_one_or_none()
+        if u_a is None:
+            u_a = User(
+                id="user-p13-alpha",
+                email="alpha_p13@example.com",
+                username="alpha_p13",
+                hashed_password="pw-pre-hashed",
+                operating_mode="autonomous",
+                tier="pro",
+                is_active=True,
+            )
+            db.add(u_a)
+        else:
+            u_a.tier = "pro"
+            u_a.is_active = True
+
+        res_b = await db.execute(select(User).where(User.id == "user-p13-beta"))
+        u_b = res_b.scalar_one_or_none()
+        if u_b is None:
+            u_b = User(
+                id="user-p13-beta",
+                email="beta_p13@example.com",
+                username="beta_p13",
+                hashed_password="pw-pre-hashed",
+                operating_mode="autonomous",
+                tier="free",
+                is_active=True,
+            )
+            db.add(u_b)
         try:
             await db.commit()
         except Exception:
@@ -275,15 +306,15 @@ def test_4_dynamic_port_allocation_concurrency():
             await ac.post(f"/api/orchestrator/projects/{p_a}/build", json={"force_build": True, "use_ai": False}, headers=headers)
             await ac.post(f"/api/orchestrator/projects/{p_b}/build", json={"force_build": True, "use_ai": False}, headers=headers)
 
-            start_a = await ac.post(f"/api/preview/{p_a}/start", headers=headers)
-            start_b = await ac.post(f"/api/preview/{p_b}/start", headers=headers)
-
-            assert start_a.status_code == 200 and start_a.json()["status"] == "running"
-            assert start_b.status_code == 200 and start_b.json()["status"] == "running"
-
-            port_a = start_a.json()["port"]
-            port_b = start_b.json()["port"]
             try:
+                start_a = await ac.post(f"/api/preview/{p_a}/start", headers=headers)
+                start_b = await ac.post(f"/api/preview/{p_b}/start", headers=headers)
+
+                assert start_a.status_code == 200 and start_a.json()["status"] == "running"
+                assert start_b.status_code == 200 and start_b.json()["status"] == "running"
+
+                port_a = start_a.json()["port"]
+                port_b = start_b.json()["port"]
                 # Ports must be strictly distinct
                 assert port_a != port_b
                 assert port_a >= 8100

@@ -80,11 +80,16 @@ class ApiClient {
 
       if (!resp.ok) {
         let errorMsg = `Request failed (${resp.status})`;
-        try {
-          const errData = await resp.json();
-          errorMsg = errData.detail || errData.message || errorMsg;
-        } catch {
-          // Ignore JSON parse error on non-json error responses
+        const rawText = await resp.text().catch(() => '');
+        if (rawText) {
+          try {
+            const errData = JSON.parse(rawText);
+            errorMsg = errData.detail || errData.error || errData.message || errorMsg;
+          } catch {
+            if (!rawText.trimStart().startsWith('<')) {
+              errorMsg = `${errorMsg}: ${rawText.trim().slice(0, 180)}`;
+            }
+          }
         }
         throw new Error(errorMsg);
       }
@@ -201,8 +206,20 @@ class ApiClient {
     forceBuild = false,
     useAi = true,
     customInstructions?: string
-  ): Promise<{ status?: string; files_written?: number; total_files?: number; ai_generated?: boolean; message?: string; approval_required?: boolean; mode?: string }> {
-    return await this.request<{ status?: string; files_written?: number; total_files?: number; ai_generated?: boolean; message?: string; approval_required?: boolean; mode?: string }>(
+  ): Promise<{
+    status?: string;
+    files_written?: number;
+    total_files?: number;
+    ai_generated?: boolean;
+    detected_framework?: string;
+    validation?: any;
+    snapshot_version?: number | null;
+    preserved_existing?: boolean;
+    message?: string;
+    approval_required?: boolean;
+    mode?: string;
+  }> {
+    return await this.request(
       `/api/orchestrator/projects/${encodeURIComponent(projectId)}/build`,
       {
         method: 'POST',
@@ -461,15 +478,30 @@ class ApiClient {
     return await this.request(`/api/preview/${encodeURIComponent(projectId)}/test-live`);
   }
 
-  async diagnoseProjectError(projectId: string): Promise<any> {
-    return await this.request(`/api/preview/${encodeURIComponent(projectId)}/diagnose`, { method: 'POST' });
+  async diagnoseProjectError(
+    projectId: string,
+    errorContext?: string,
+    extraLogs?: string[]
+  ): Promise<any> {
+    const body = errorContext || extraLogs
+      ? JSON.stringify({ error_context: errorContext, extra_logs: extraLogs })
+      : undefined;
+    return await this.request(`/api/preview/${encodeURIComponent(projectId)}/diagnose`, {
+      method: 'POST',
+      body,
+    });
   }
 
   async applyProjectFix(
     projectId: string,
     file: string,
     originalSnippet: string,
-    replacementSnippet: string
+    replacementSnippet: string,
+    options?: {
+      content?: string;
+      actions?: Array<Record<string, any>>;
+      rebuildAndRestart?: boolean;
+    }
   ): Promise<any> {
     return await this.request(`/api/preview/${encodeURIComponent(projectId)}/apply-fix`, {
       method: 'POST',
@@ -477,7 +509,20 @@ class ApiClient {
         file,
         original_snippet: originalSnippet,
         replacement_snippet: replacementSnippet,
+        content: options?.content,
+        actions: options?.actions,
+        rebuild_and_restart: options?.rebuildAndRestart ?? true,
       }),
+    });
+  }
+
+  async autoRepairProject(
+    projectId: string,
+    payload?: { error_context?: string; extra_logs?: string[]; max_attempts?: number }
+  ): Promise<any> {
+    return await this.request(`/api/preview/${encodeURIComponent(projectId)}/auto-repair`, {
+      method: 'POST',
+      body: payload ? JSON.stringify(payload) : undefined,
     });
   }
 

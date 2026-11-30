@@ -58,7 +58,15 @@ def extract_json_from_llm(text: Optional[str]) -> Any:
         except Exception:
             pass
 
-    # If an object is the primary structure
+    # If an object is the primary structure (string-literal aware balanced scan first)
+    from backend.services.code_validator import _extract_balanced_json_slice
+    balanced_obj = _extract_balanced_json_slice(cleaned)
+    if balanced_obj:
+        try:
+            return json.loads(balanced_obj)
+        except Exception:
+            pass
+
     if first_brace != -1 and last_brace != -1:
         candidate = cleaned[first_brace:last_brace + 1]
         try:
@@ -197,14 +205,6 @@ async def fetch_page_content(url: str, max_chars: int = 15000) -> dict:
 
 # ── AI Analysis ──────────────────────────────────────────────────────────────
 
-async def analyze_with_ai(prompt: str, system_prompt: Optional[str] = None, temperature: float = 0.5) -> Optional[str]:
-    """Send a prompt to the configured AI provider and get a response."""
-    if not settings.ai_configured:
-        logger.warning("AI provider not configured")
-        return None
-
-    sys_msg = system_prompt or "You are an elite software architect and opportunity discovery engine. Return accurate, high-quality, strictly formatted output without conversational filler."
-
 async def _call_google_ai_studio(prompt: str, sys_msg: Optional[str] = None, temperature: float = 0.3) -> Optional[str]:
     """Call Google AI Studio (Gemini) API directly via REST or via SDK."""
     api_key = settings.effective_google_api_key
@@ -262,82 +262,35 @@ async def _call_google_ai_studio(prompt: str, sys_msg: Optional[str] = None, tem
     return None
 
 
-async def analyze_with_ai(prompt: str, system_prompt: Optional[str] = None, temperature: float = 0.3) -> Optional[str]:
-    """Execute analysis via configured AI provider (OpenRouter, Google AI Studio, or Anthropic)."""
+async def analyze_with_ai(
+    prompt: str,
+    system_prompt: Optional[str] = None,
+    temperature: float = 0.3,
+    max_tokens: int = 8192,
+    timeout_seconds: float = 90.0,
+    json_mode: bool = False,
+) -> Optional[str]:
+    """Execute analysis via configured AI provider with retries, timeouts, and fallback."""
     if not settings.ai_configured:
         logger.warning("AI provider not configured")
         return None
 
-    sys_msg = system_prompt or "You are an elite software architect and opportunity discovery engine. Return accurate, high-quality, strictly formatted output without conversational filler."
+    from backend.services.ai_provider import invoke_ai_detailed
 
-    try:
-        # If explicitly Google AI Studio or only Google API key provided
-        if settings.AI_PROVIDER == "google" or (settings.effective_google_api_key and not settings.OPENROUTER_API_KEY):
-            res_text = await _call_google_ai_studio(prompt, sys_msg=sys_msg, temperature=temperature)
-            if res_text:
-                return res_text
-            # If Google failed, try openrouter fallback if available
-            if settings.OPENROUTER_API_KEY:
-                logger.info("Google AI Studio did not return content, attempting OpenRouter fallback...")
+    result = await invoke_ai_detailed(
+        prompt,
+        system_prompt=system_prompt,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        timeout_seconds=timeout_seconds,
+        json_mode=json_mode,
+    )
+    if result.ok:
+        return result.content
 
-        # If OpenRouter is configured or selected
-        if settings.AI_PROVIDER == "openrouter" or settings.OPENROUTER_API_KEY:
-            async with httpx.AsyncClient(timeout=75.0) as client:
-                res = await client.post(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {settings.OPENROUTER_API_KEY}",
-                        "HTTP-Referer": "https://problempilot.ai",
-                        "X-Title": "ProblemPilot AI",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": settings.OPENROUTER_MODEL,
-                        "messages": [
-                            {"role": "system", "content": sys_msg},
-                            {"role": "user", "content": prompt},
-                        ],
-                        "temperature": temperature,
-                    },
-                )
-                if res.status_code == 200:
-                    data = res.json()
-                    choices = data.get("choices", [])
-                    if choices:
-                        return choices[0].get("message", {}).get("content", "")
-                elif res.status_code in (401, 402):
-                    logger.error(f"OpenRouter API error {res.status_code}. Attempting Google AI Studio fallback if available...")
-                    if settings.effective_google_api_key:
-                        google_res = await _call_google_ai_studio(prompt, sys_msg=sys_msg, temperature=temperature)
-                        if google_res:
-                            return google_res
-                else:
-                    logger.error(f"OpenRouter API returned status {res.status_code}: {res.text[:200]}")
-
-            # Fallback to Google AI Studio if OpenRouter was tried but returned nothing
-            if settings.effective_google_api_key:
-                google_res = await _call_google_ai_studio(prompt, sys_msg=sys_msg, temperature=temperature)
-                if google_res:
-                    return google_res
-
-        elif settings.AI_PROVIDER == "anthropic":
-            import anthropic
-            client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
-            response = client.messages.create(
-                model="claude-sonnet-4-20250514",
-                max_tokens=4096,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            return response.content[0].text
-    except Exception as e:
-        logger.error(f"AI analysis failed: {e}")
-        # Final safety fallback to Google AI Studio if available
-        if settings.effective_google_api_key:
-            try:
-                return await _call_google_ai_studio(prompt, sys_msg=sys_msg, temperature=temperature)
-            except Exception:
-                pass
-        return None
+    if settings.effective_google_api_key:
+        return await _call_google_ai_studio(prompt, sys_msg=system_prompt, temperature=temperature)
+    return None
 
 
 # ── Problem Extraction Prompt ────────────────────────────────────────────────

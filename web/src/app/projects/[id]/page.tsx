@@ -59,10 +59,14 @@ export default function ProjectDetailsPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState<string | null>(null);
   const [actionResult, setActionResult] = useState<string | null>(null);
+  const [buildPhase, setBuildPhase] = useState<'idle' | 'generating_files' | 'validating_files' | 'ready' | 'failed'>('idle');
+  const [buildError, setBuildError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'preview' | 'copilot' | 'blueprint' | 'files' | 'test' | 'terminal' | 'teaching'>('preview');
 
   // Preview & Live Sandbox State
-  const [previewStatus, setPreviewStatus] = useState<'not_started' | 'starting' | 'running' | 'failed' | 'stopped'>('not_started');
+  const [previewStatus, setPreviewStatus] = useState<'not_started' | 'starting' | 'running' | 'failed' | 'blocked' | 'stopped'>('not_started');
+  const [previewStage, setPreviewStage] = useState<string>('not_started');
+  const [previewFramework, setPreviewFramework] = useState<string | null>(null);
   const [previewPort, setPreviewPort] = useState<number | null>(null);
   const [previewPid, setPreviewPid] = useState<number | null>(null);
   const [previewUptime, setPreviewUptime] = useState<number>(0);
@@ -86,11 +90,17 @@ export default function ProjectDetailsPage() {
     file: string;
     original_snippet: string;
     replacement_snippet: string;
+    content?: string;
+    actions?: Array<Record<string, any>>;
     explanation_of_fix: string;
   } | null>(null);
   const [diagnosing, setDiagnosing] = useState(false);
   const [applyingFix, setApplyingFix] = useState(false);
+  const [repairPhase, setRepairPhase] = useState<
+    'idle' | 'diagnosis_in_progress' | 'applying_repair' | 'rebuilding_after_repair' | 'repair_successful' | 'repair_failed'
+  >('idle');
   const [fixMessage, setFixMessage] = useState<string | null>(null);
+  const [lastRepairedFile, setLastRepairedFile] = useState<string | null>(null);
 
   // Test and Verification State
   const [testResults, setTestResults] = useState<{
@@ -184,15 +194,23 @@ export default function ProjectDetailsPage() {
     try {
       const st = await api.getProjectPreviewStatus(projectId);
       setPreviewStatus(st.status);
+      if (st.stage) setPreviewStage(st.stage);
+      if (st.framework) setPreviewFramework(st.framework);
       setPreviewPort(st.port);
       setPreviewPid(st.pid);
-      if (st.uptime_seconds) setPreviewUptime(st.uptime_seconds);
-      if (st.error_message) setPreviewError(st.error_message);
+      if (st.uptime_seconds !== undefined) setPreviewUptime(st.uptime_seconds);
+      if (st.status === 'running') {
+        setPreviewError(null);
+      } else if (st.error_message) {
+        setPreviewError(st.error_message);
+      }
 
       const logData = await api.getProjectPreviewLogs(projectId, 100);
-      setPreviewLogs(logData.logs || []);
+      if (Array.isArray(logData.logs)) {
+        setPreviewLogs(logData.logs);
+      }
       return st;
-    } catch (e) {
+    } catch {
       // Ignored if unauthenticated or network error
     }
   };
@@ -204,9 +222,10 @@ export default function ProjectDetailsPage() {
 
   useEffect(() => {
     if (previewStatus !== 'running' && previewStatus !== 'starting') return;
+    const pollMs = previewStatus === 'starting' ? 1200 : 4000;
     const interval = setInterval(async () => {
       await loadPreviewStatus();
-    }, 4000);
+    }, pollMs);
     return () => clearInterval(interval);
   }, [previewStatus, projectId]);
 
@@ -217,22 +236,32 @@ export default function ProjectDetailsPage() {
     }
     setIsStartingPreview(true);
     setPreviewError(null);
+    setPreviewStatus('starting');
+    setPreviewStage('installing_dependencies');
     try {
       const res = await api.startProjectPreview(projectId);
+      if (res.logs && Array.isArray(res.logs)) {
+        setPreviewLogs(res.logs);
+      }
+      if (res.framework) setPreviewFramework(res.framework);
       if (res.success) {
         setPreviewStatus('running');
+        setPreviewStage('running');
         setPreviewPort(res.port);
         setPreviewPid(res.pid);
         setPreviewKey((k) => k + 1);
         setActiveTab('preview');
         await loadPreviewStatus();
       } else {
-        setPreviewStatus(res.not_built ? 'not_started' : 'failed');
+        const nextStatus = res.not_built ? 'not_started' : res.status === 'blocked' ? 'blocked' : 'failed';
+        setPreviewStatus(nextStatus);
+        setPreviewStage(res.stage || nextStatus);
         setPreviewError(res.error || 'Server startup failed.');
         await loadPreviewStatus();
       }
     } catch (err: any) {
       setPreviewStatus('failed');
+      setPreviewStage('failed');
       setPreviewError(err.message || 'Failed to communicate with preview engine.');
     } finally {
       setIsStartingPreview(false);
@@ -243,28 +272,37 @@ export default function ProjectDetailsPage() {
     try {
       await api.stopProjectPreview(projectId);
       setPreviewStatus('stopped');
+      setPreviewStage('stopped');
       await loadPreviewStatus();
     } catch (err: any) {
-      alert(`Stop failed: ${err.message}`);
+      setPreviewError(`Stop failed: ${err.message}`);
     }
   };
 
   const handleRestartServer = async () => {
     setIsStartingPreview(true);
     setPreviewError(null);
+    setPreviewStage('building_application');
     try {
       const res = await api.restartProjectPreview(projectId);
+      if (res.logs && Array.isArray(res.logs)) {
+        setPreviewLogs(res.logs);
+      }
+      if (res.framework) setPreviewFramework(res.framework);
       if (res.success) {
         setPreviewStatus('running');
+        setPreviewStage('running');
         setPreviewPort(res.port);
         setPreviewKey((k) => k + 1);
         await loadPreviewStatus();
       } else {
-        setPreviewStatus('failed');
+        setPreviewStatus(res.status === 'blocked' ? 'blocked' : 'failed');
+        setPreviewStage(res.stage || 'failed');
         setPreviewError(res.error || 'Restart failed.');
       }
     } catch (err: any) {
       setPreviewStatus('failed');
+      setPreviewStage('failed');
       setPreviewError(err.message);
     } finally {
       setIsStartingPreview(false);
@@ -278,7 +316,7 @@ export default function ProjectDetailsPage() {
       setLiveTestResults(res);
       await loadPreviewStatus();
     } catch (err: any) {
-      alert(`Live test failed: ${err.message}`);
+      setPreviewError(`Live test failed: ${err.message}`);
     } finally {
       setLiveTesting(false);
     }
@@ -286,12 +324,15 @@ export default function ProjectDetailsPage() {
 
   const handleDiagnoseError = async () => {
     setDiagnosing(true);
+    setRepairPhase('diagnosis_in_progress');
     setFixMessage(null);
     try {
-      const res = await api.diagnoseProjectError(projectId);
+      const res = await api.diagnoseProjectError(projectId, previewError || undefined, previewLogs.slice(-50));
       setAiDiagnosis(res);
+      setRepairPhase('idle');
     } catch (err: any) {
-      alert(`AI Diagnosis failed: ${err.message}`);
+      setRepairPhase('repair_failed');
+      setFixMessage(`Diagnosis failed: ${err.message}`);
     } finally {
       setDiagnosing(false);
     }
@@ -300,39 +341,128 @@ export default function ProjectDetailsPage() {
   const handleApplyFix = async () => {
     if (!aiDiagnosis) return;
     setApplyingFix(true);
+    setRepairPhase('applying_repair');
+    setFixMessage('Applying validated repair and persisting changes...');
+    const targetFile = aiDiagnosis.file;
     try {
+      setLastRepairedFile(targetFile);
       const res = await api.applyProjectFix(
         projectId,
-        aiDiagnosis.file,
+        targetFile,
         aiDiagnosis.original_snippet,
-        aiDiagnosis.replacement_snippet
+        aiDiagnosis.replacement_snippet,
+        {
+          content: aiDiagnosis.content,
+          actions: aiDiagnosis.actions,
+          rebuildAndRestart: false,
+        }
       );
-      if (res.success) {
-        setFixMessage('Targeted fix applied! Restarting sandbox...');
+      if (!res.success) {
+        setRepairPhase('repair_failed');
+        setFixMessage(`Repair could not be applied: ${res.message}`);
+        return;
+      }
+
+      setRepairPhase('rebuilding_after_repair');
+      setFixMessage(`Repair saved (${(res.modified_files || [targetFile]).join(', ')}). Rebuilding and verifying server startup...`);
+      await loadData();
+
+      const restartRes = await api.restartProjectPreview(projectId);
+      if (restartRes.logs && Array.isArray(restartRes.logs)) {
+        setPreviewLogs(restartRes.logs);
+      }
+      if (restartRes.success) {
+        setPreviewStatus('running');
+        setPreviewStage('running');
+        setPreviewPort(restartRes.port);
+        setPreviewError(null);
+        setPreviewKey((k) => k + 1);
         setAiDiagnosis(null);
-        await handleRestartServer();
+        setRepairPhase('repair_successful');
+        setFixMessage(`Repair successful: fixed ${(res.modified_files || [targetFile]).join(', ')}, rebuilt project, and verified running preview on port ${restartRes.port}.`);
+        await loadPreviewStatus();
       } else {
-        alert(`Fix could not be applied: ${res.message}`);
+        setPreviewStatus('failed');
+        setPreviewStage(restartRes.stage || 'failed');
+        setPreviewError(restartRes.error || 'Rebuild failed after repair.');
+        setRepairPhase('repair_failed');
+        setFixMessage(`Repair failed verification: ${restartRes.error || 'Application did not start cleanly.'}`);
+        await loadPreviewStatus();
       }
     } catch (err: any) {
-      alert(`Failed to apply fix: ${err.message}`);
+      setRepairPhase('repair_failed');
+      setFixMessage(`Failed to apply repair: ${err.message}`);
     } finally {
       setApplyingFix(false);
     }
   };
 
-  const handleRollbackFix = async () => {
-    if (!aiDiagnosis) return;
+  const handleAutoRepair = async () => {
+    setApplyingFix(true);
+    setDiagnosing(true);
+    setRepairPhase('diagnosis_in_progress');
+    setFixMessage('Diagnosis in progress: analyzing logs & project files...');
     try {
-      const res = await api.rollbackProjectFix(projectId, aiDiagnosis.file);
-      if (res.success) {
-        alert(res.message);
-        await handleRestartServer();
+      const progressTimer = setTimeout(() => {
+        setRepairPhase((prev) => (prev === 'diagnosis_in_progress' ? 'rebuilding_after_repair' : prev));
+      }, 2500);
+      const res = await api.autoRepairProject(projectId, {
+        error_context: previewError || undefined,
+        extra_logs: previewLogs.slice(-50),
+        max_attempts: 2,
+      });
+      clearTimeout(progressTimer);
+      await loadData();
+
+      if (res.logs && Array.isArray(res.logs)) {
+        setPreviewLogs(res.logs);
+      }
+      if (res.modified_files?.length) {
+        setLastRepairedFile(res.modified_files[0]);
+      }
+
+      if (res.success && res.resolved) {
+        setPreviewStatus('running');
+        setPreviewStage('running');
+        setPreviewPort(res.preview?.port || null);
+        setPreviewError(null);
+        setPreviewKey((k) => k + 1);
+        setAiDiagnosis(null);
+        setRepairPhase('repair_successful');
+        setFixMessage(res.message || 'Repair successful and verified!');
+        await loadPreviewStatus();
       } else {
-        alert(`Rollback failed: ${res.message}`);
+        setPreviewStatus('failed');
+        setPreviewStage('failed');
+        setPreviewError(res.latest_error || res.message || 'Automatic repair failed.');
+        setRepairPhase('repair_failed');
+        setFixMessage(res.message || 'Repair failed after recovery attempts.');
+        await loadPreviewStatus();
       }
     } catch (err: any) {
-      alert(`Rollback failed: ${err.message}`);
+      setRepairPhase('repair_failed');
+      setFixMessage(`Auto-repair error: ${err.message}`);
+    } finally {
+      setApplyingFix(false);
+      setDiagnosing(false);
+    }
+  };
+
+  const handleRollbackFix = async (explicitFile?: string) => {
+    const fileToRollback = explicitFile || aiDiagnosis?.file || lastRepairedFile;
+    if (!fileToRollback) return;
+    try {
+      const res = await api.rollbackProjectFix(projectId, fileToRollback);
+      if (res.success) {
+        setFixMessage(`Rolled back ${fileToRollback}. Restarting server...`);
+        setRepairPhase('idle');
+        await loadData();
+        await handleRestartServer();
+      } else {
+        setFixMessage(`Rollback failed: ${res.message}`);
+      }
+    } catch (err: any) {
+      setFixMessage(`Rollback failed: ${err.message}`);
     }
   };
 
@@ -344,22 +474,36 @@ export default function ProjectDetailsPage() {
 
   const handleBuildWorkspace = async (useAi = true, customNotes?: string) => {
     setActionLoading('build');
-    setActionResult(null);
+    setBuildPhase('generating_files');
+    setBuildError(null);
+    setActionResult('Generating files...');
+    const validationTimer = setTimeout(() => {
+      setBuildPhase((prev) => (prev === 'generating_files' ? 'validating_files' : prev));
+      setActionResult((prev) => (prev === 'Generating files...' ? 'Validating files and checking manifest...' : prev));
+    }, 3500);
+
     try {
       const res: any = await api.buildWorkspace(projectId, true, useAi, customNotes);
+      clearTimeout(validationTimer);
       if (res.approval_required) {
+        setBuildPhase('idle');
         setActionResult(
           `⚠️ Workspace build requires approval in ${res.mode || 'guided/hybrid'} mode. Switch to Autonomous mode in the sidebar or approve under 'Security Approvals' to proceed.`
         );
       } else {
         const genType = res.ai_generated ? 'AI synthesized from scratch' : 'generated';
+        const fwLabel = res.detected_framework ? ` [${res.detected_framework}]` : '';
+        setBuildPhase('ready');
         setActionResult(
-          `Workspace successfully ${genType}! ${res.files_written || res.files?.length || 0} source files created.`
+          `Workspace successfully ${genType}${fwLabel}! ${res.files_written || res.files?.length || 0} validated files persisted.`
         );
         setActiveTab('files');
       }
       await loadData();
     } catch (err: any) {
+      clearTimeout(validationTimer);
+      setBuildPhase('failed');
+      setBuildError(err.message || 'Workspace generation failed.');
       setActionResult(`Build failed: ${err.message}`);
     } finally {
       setActionLoading(null);
@@ -824,12 +968,50 @@ export default function ProjectDetailsPage() {
       </div>
 
       {/* Action Notification Alert */}
-      {actionResult && (
-        <div className="rounded-xl border border-brand-500/40 bg-brand-500/10 p-3.5 text-xs text-brand-200 flex items-center justify-between">
-          <span>{actionResult}</span>
-          <button onClick={() => setActionResult(null)} className="text-slate-400 hover:text-white text-sm">
-            &times;
-          </button>
+      {(actionResult || buildPhase === 'failed') && (
+        <div
+          className={`rounded-xl border p-3.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
+            buildPhase === 'failed'
+              ? 'border-accent-rose/50 bg-accent-rose/10 text-rose-200'
+              : 'border-brand-500/40 bg-brand-500/10 text-brand-200'
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {buildPhase === 'generating_files' || buildPhase === 'validating_files' ? (
+              <span className="h-2 w-2 rounded-full bg-amber-400 animate-ping shrink-0" />
+            ) : null}
+            <span>{actionResult || buildError}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            {buildPhase === 'failed' && (
+              <>
+                <button
+                  onClick={() => handleBuildWorkspace(true)}
+                  disabled={Boolean(actionLoading)}
+                  className="btn-press rounded-lg bg-brand-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-brand-500"
+                >
+                  Retry AI Build
+                </button>
+                <button
+                  onClick={() => handleBuildWorkspace(false)}
+                  disabled={Boolean(actionLoading)}
+                  className="btn-press rounded-lg border border-border-subtle bg-surface-400 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-surface-500"
+                >
+                  Build Safe Template
+                </button>
+              </>
+            )}
+            <button
+              onClick={() => {
+                setActionResult(null);
+                setBuildError(null);
+                if (buildPhase === 'failed' || buildPhase === 'ready') setBuildPhase('idle');
+              }}
+              className="text-slate-400 hover:text-white text-sm"
+            >
+              &times;
+            </button>
+          </div>
         </div>
       )}
 
@@ -1111,22 +1293,33 @@ export default function ProjectDetailsPage() {
                         ? 'bg-accent-emerald animate-ping'
                         : previewStatus === 'starting'
                         ? 'bg-amber-400 animate-pulse'
-                        : previewStatus === 'failed'
+                        : previewStatus === 'failed' || previewStatus === 'blocked'
                         ? 'bg-accent-rose'
                         : 'bg-slate-500'
                     }`}
                   />
                   <span className="text-xs font-bold uppercase tracking-wider text-white">
                     {previewStatus === 'running'
-                      ? `Running (Port ${previewPort})`
+                      ? `Running Successfully (Port ${previewPort})`
                       : previewStatus === 'starting'
-                      ? 'Starting Sandbox...'
+                      ? previewStage === 'installing_dependencies'
+                        ? 'Installing Dependencies...'
+                        : previewStage === 'building_application'
+                        ? 'Building Application...'
+                        : 'Starting Application...'
+                      : previewStatus === 'blocked'
+                      ? 'Execution Blocked'
                       : previewStatus === 'failed'
-                      ? 'Failed'
+                      ? 'Startup Failed'
                       : previewStatus === 'stopped'
                       ? 'Stopped'
                       : 'Not Started'}
                   </span>
+                  {previewFramework && previewFramework !== 'unknown' && (
+                    <span className="rounded bg-surface-400 px-1.5 py-0.5 text-[10px] font-mono text-slate-300 border border-border-subtle">
+                      {previewFramework}
+                    </span>
+                  )}
                 </div>
 
                 {previewStatus === 'running' && (
@@ -1297,34 +1490,110 @@ export default function ProjectDetailsPage() {
             </div>
           )}
 
-          {/* Error & AI Diagnosis Card (if failed) */}
-          {previewStatus === 'failed' && (
+          {/* Repair Status Banner (visible across failed and recovered states) */}
+          {(fixMessage || repairPhase !== 'idle') && (
+            <div
+              className={`rounded-xl border p-3.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                repairPhase === 'repair_successful'
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                  : repairPhase === 'repair_failed'
+                  ? 'border-accent-rose/40 bg-accent-rose/10 text-rose-200'
+                  : 'border-brand-500/40 bg-brand-500/10 text-brand-200'
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                <span className="font-bold uppercase tracking-wider text-[10px] px-1.5 py-0.5 rounded bg-black/30">
+                  {repairPhase === 'diagnosis_in_progress'
+                    ? 'Diagnosis in progress'
+                    : repairPhase === 'applying_repair'
+                    ? 'Applying repair'
+                    : repairPhase === 'rebuilding_after_repair'
+                    ? 'Rebuilding after repair'
+                    : repairPhase === 'repair_successful'
+                    ? 'Repair successful'
+                    : repairPhase === 'repair_failed'
+                    ? 'Repair failed'
+                    : 'Repair Status'}
+                </span>
+                <span>{fixMessage}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                {lastRepairedFile && (
+                  <button
+                    onClick={() => handleRollbackFix(lastRepairedFile)}
+                    className="btn-press rounded-lg border border-border-subtle bg-surface-400 px-2.5 py-1 text-[11px] text-slate-200 hover:text-white"
+                  >
+                    Rollback {lastRepairedFile}
+                  </button>
+                )}
+                <button
+                  onClick={() => {
+                    setFixMessage(null);
+                    setRepairPhase('idle');
+                  }}
+                  className="text-slate-400 hover:text-white text-sm"
+                >
+                  &times;
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Error & AI Diagnosis Card (if failed or blocked) */}
+          {(previewStatus === 'failed' || previewStatus === 'blocked') && (
             <div className="rounded-2xl border border-accent-rose/40 bg-accent-rose/10 p-5 space-y-4 shadow-xl">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="flex items-center gap-2">
-                  <AlertCircle className="h-5 w-5 text-accent-rose shrink-0" />
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="h-5 w-5 text-accent-rose shrink-0 mt-0.5" />
                   <div>
-                    <h4 className="text-xs font-bold text-white">Application Startup or Runtime Error</h4>
-                    <p className="text-[11px] text-rose-200 mt-0.5">{previewError || 'Process terminated with non-zero exit code.'}</p>
+                    <h4 className="text-xs font-bold text-white">
+                      {previewStatus === 'blocked' ? 'Sandbox Policy Blocked Execution' : 'Application Startup or Runtime Error'}
+                    </h4>
+                    <p className="text-[11px] text-rose-200 mt-0.5 whitespace-pre-wrap">{previewError || 'Process terminated with non-zero exit code.'}</p>
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {previewStatus === 'failed' && (
+                    <>
+                      <button
+                        onClick={handleAutoRepair}
+                        disabled={diagnosing || applyingFix}
+                        className="btn-press flex items-center gap-1.5 rounded-xl bg-accent-emerald px-3.5 py-1.5 text-xs font-bold text-slate-900 hover:bg-emerald-400 shadow-sm disabled:opacity-50"
+                      >
+                        <Wrench className="h-3.5 w-3.5" />
+                        <span>{applyingFix ? 'Repairing & Rebuilding...' : 'Auto-Repair & Verify'}</span>
+                      </button>
+                      <button
+                        onClick={handleDiagnoseError}
+                        disabled={diagnosing || applyingFix}
+                        className="btn-press flex items-center gap-1.5 rounded-xl bg-brand-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-brand-500 shadow-sm disabled:opacity-50"
+                      >
+                        <Bug className="h-3.5 w-3.5 text-amber-300" />
+                        <span>{diagnosing ? 'Diagnosis in progress...' : 'Diagnose & Preview Fix'}</span>
+                      </button>
+                    </>
+                  )}
                   <button
-                    onClick={handleDiagnoseError}
-                    disabled={diagnosing}
-                    className="btn-press flex items-center gap-1.5 rounded-xl bg-brand-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-brand-500 shadow-sm"
+                    onClick={handleStartServer}
+                    disabled={isStartingPreview}
+                    className="btn-press rounded-xl border border-border-subtle bg-surface-400 px-3 py-1.5 text-xs text-slate-200 hover:text-white"
                   >
-                    <Bug className="h-3.5 w-3.5 text-amber-300" />
-                    <span>{diagnosing ? 'AI Diagnosing Error...' : 'Ask AI to Diagnose & Fix'}</span>
+                    Retry Start
                   </button>
                   <button
                     onClick={() => setActiveTab('terminal')}
                     className="btn-press rounded-xl border border-border-subtle bg-surface-400 px-3 py-1.5 text-xs text-slate-300 hover:text-white"
                   >
-                    View Logs
+                    View Logs ({previewLogs.length})
                   </button>
                 </div>
               </div>
+
+              {previewLogs.length > 0 && (
+                <pre className="rounded-xl bg-black/70 border border-border-subtle p-3 font-mono text-[11px] text-rose-200 max-h-36 overflow-y-auto whitespace-pre-wrap">
+                  {previewLogs.slice(-12).join('\n')}
+                </pre>
+              )}
 
               {/* AI Diagnosis Details & Proposed Targeted Fix */}
               {aiDiagnosis && (
@@ -1332,13 +1601,18 @@ export default function ProjectDetailsPage() {
                   <div className="flex items-center gap-2">
                     <Sparkles className="h-4 w-4 text-brand-400" />
                     <span className="text-xs font-bold text-white uppercase tracking-wider">
-                      AI Diagnosis & Targeted Code Fix
+                      AI Diagnosis &amp; Structured Code Fix
                     </span>
                   </div>
                   <div>
                     <div className="text-xs font-bold text-accent-cyan">{aiDiagnosis.summary}</div>
                     <p className="text-xs text-slate-300 mt-1">{aiDiagnosis.root_cause}</p>
-                    <div className="text-[11px] text-brand-300 font-mono mt-1">Target File: {aiDiagnosis.file}</div>
+                    <div className="text-[11px] text-brand-300 font-mono mt-1">
+                      Target File{(aiDiagnosis.actions?.length || 0) > 1 ? `s (${aiDiagnosis.actions?.length})` : ''}:{' '}
+                      {aiDiagnosis.actions?.length
+                        ? aiDiagnosis.actions.map((a: any) => a.file).join(', ')
+                        : aiDiagnosis.file}
+                    </div>
                   </div>
 
                   {aiDiagnosis.original_snippet && (
@@ -1350,11 +1624,13 @@ export default function ProjectDetailsPage() {
                     </div>
                   )}
 
-                  {aiDiagnosis.replacement_snippet && (
+                  {(aiDiagnosis.replacement_snippet || aiDiagnosis.content) && (
                     <div className="space-y-1">
-                      <span className="text-[10px] font-semibold text-emerald-400 uppercase">Targeted Replacement:</span>
-                      <pre className="rounded bg-black/60 p-2 font-mono text-[11px] text-emerald-300 overflow-x-auto">
-                        <code>{aiDiagnosis.replacement_snippet}</code>
+                      <span className="text-[10px] font-semibold text-emerald-400 uppercase">
+                        {aiDiagnosis.content ? 'Validated Replacement File:' : 'Targeted Replacement:'}
+                      </span>
+                      <pre className="rounded bg-black/60 p-2 font-mono text-[11px] text-emerald-300 overflow-x-auto max-h-64 overflow-y-auto">
+                        <code>{aiDiagnosis.replacement_snippet || aiDiagnosis.content}</code>
                       </pre>
                     </div>
                   )}
@@ -1363,13 +1639,13 @@ export default function ProjectDetailsPage() {
                     <button
                       onClick={handleApplyFix}
                       disabled={applyingFix}
-                      className="btn-press flex items-center gap-1.5 rounded-lg bg-accent-emerald px-3.5 py-1.5 text-xs font-bold text-slate-900 hover:bg-emerald-400 shadow-sm"
+                      className="btn-press flex items-center gap-1.5 rounded-lg bg-accent-emerald px-3.5 py-1.5 text-xs font-bold text-slate-900 hover:bg-emerald-400 shadow-sm disabled:opacity-50"
                     >
                       <Wrench className="h-3.5 w-3.5" />
-                      <span>{applyingFix ? 'Applying Fix...' : 'Approve & Apply Fix'}</span>
+                      <span>{applyingFix ? 'Applying & Rebuilding...' : 'Approve, Persist & Rebuild'}</span>
                     </button>
                     <button
-                      onClick={handleRollbackFix}
+                      onClick={() => handleRollbackFix()}
                       className="btn-press flex items-center gap-1.5 rounded-lg border border-border-subtle bg-surface-400 px-3 py-1.5 text-xs text-slate-300 hover:text-white"
                       title="Rollback previous fix from backup"
                     >
@@ -1377,12 +1653,6 @@ export default function ProjectDetailsPage() {
                       <span>Rollback</span>
                     </button>
                   </div>
-                </div>
-              )}
-
-              {fixMessage && (
-                <div className="rounded-lg bg-emerald-500/20 border border-emerald-500/30 p-2.5 text-xs text-emerald-300 font-medium">
-                  {fixMessage}
                 </div>
               )}
             </div>
@@ -1411,9 +1681,15 @@ export default function ProjectDetailsPage() {
             ) : previewStatus === 'starting' ? (
               <div className="text-center py-24 space-y-4">
                 <div className="mx-auto h-12 w-12 rounded-full border-2 border-brand-500 border-t-transparent animate-spin" />
-                <h3 className="text-sm font-bold text-white">Booting Isolated Sandbox Container...</h3>
+                <h3 className="text-sm font-bold text-white">
+                  {previewStage === 'installing_dependencies'
+                    ? 'Installing Dependencies...'
+                    : previewStage === 'building_application'
+                    ? 'Building Application...'
+                    : 'Starting Application in Isolated Sandbox...'}
+                </h3>
                 <p className="text-xs text-slate-400 max-w-sm mx-auto">
-                  Allocating dynamic TCP port, configuring sanitized execution environment, and verifying liveness health check probe.
+                  Allocating dynamic TCP port, configuring sanitized execution environment, and verifying framework health probe.
                 </p>
               </div>
             ) : (!project?.files || project.files.length === 0) ? (

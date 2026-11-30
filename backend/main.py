@@ -5,11 +5,13 @@ import logging
 from pathlib import Path
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, Depends
+from fastapi import FastAPI, Request, Depends, HTTPException
+from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import SQLAlchemyError
 
 from backend.config import settings
 from backend.database import init_db, get_db
@@ -60,6 +62,85 @@ from backend.middleware.rate_limiter import RateLimiterMiddleware
 
 # Rate Limiter & Payload Size Governance Middleware
 app.add_middleware(RateLimiterMiddleware)
+
+
+def _sanitize_error_message(raw_msg: str) -> str:
+    """Strip any accidental API keys/tokens from error messages surfaced to clients."""
+    import re
+    msg = str(raw_msg or "An unexpected server error occurred.")
+    for secret_val in (
+        settings.OPENROUTER_API_KEY,
+        settings.GOOGLE_API_KEY,
+        settings.GEMINI_API_KEY,
+        settings.GOOGLE_AI_STUDIO_API_KEY,
+        settings.ANTHROPIC_API_KEY,
+        settings.SECRET_KEY,
+        settings.GITHUB_CLIENT_SECRET,
+    ):
+        if secret_val and len(secret_val) > 6 and secret_val in msg:
+            msg = msg.replace(secret_val, "***REDACTED***")
+    msg = re.sub(r"sk-[A-Za-z0-9\-_]{10,}", "***REDACTED***", msg)
+    return msg[:600]
+
+
+from backend.services.workspace_builder import WorkspaceGenerationError
+
+
+@app.exception_handler(WorkspaceGenerationError)
+async def workspace_generation_exception_handler(request: Request, exc: WorkspaceGenerationError):
+    safe_msg = _sanitize_error_message(exc.message)
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "detail": safe_msg,
+            "error": safe_msg,
+            "code": exc.error_code,
+            "stage": exc.stage,
+            "recoverable": exc.recoverable,
+            "diagnostics": exc.diagnostics,
+        },
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": "Invalid request payload.",
+            "error": "Invalid request payload.",
+            "code": "REQUEST_VALIDATION_ERROR",
+            "errors": exc.errors()[:10],
+        },
+    )
+
+
+@app.exception_handler(SQLAlchemyError)
+async def sqlalchemy_exception_handler(request: Request, exc: SQLAlchemyError):
+    logger.error("Unhandled database error on %s %s: %s", request.method, request.url.path, exc, exc_info=True)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "A database operation failed cleanly and was rolled back. Please retry.",
+            "error": "Database operation failed",
+            "code": "DATABASE_ERROR",
+            "recoverable": True,
+        },
+    )
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    logger.error("Unhandled exception on %s %s: %s", request.method, request.url.path, exc, exc_info=True)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "An unexpected internal error occurred. Detailed diagnostics have been logged server-side.",
+            "error": "Internal server error",
+            "code": "INTERNAL_SERVER_ERROR",
+            "recoverable": True,
+        },
+    )
 
 # ── API Routers ──────────────────────────────────────────────────────────────
 from backend.routers import auth, research, projects, approvals, discover, orchestrator, integrations, preview, editor, benchmarks, admin
