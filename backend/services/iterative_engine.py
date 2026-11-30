@@ -581,6 +581,30 @@ class CodeModificationEngine:
     validates Python syntax before committing, and coordinates preview reloads.
     """
 
+    EXCLUDED_DIRS = {".history", ".git", ".venv", "venv", "__pycache__", "node_modules", ".pytest_cache"}
+    EXCLUDED_SUFFIXES = {".pyc", ".log", ".pem", ".key"}
+
+    @classmethod
+    def iter_workspace_files(cls, workspace_dir: Path) -> List[Path]:
+        """Yield all editable project files under workspace_dir, preserving nested subdirectories."""
+        workspace_dir = Path(workspace_dir).resolve()
+        if not workspace_dir.exists():
+            return []
+        files: List[Path] = []
+        for item in sorted(workspace_dir.rglob("*")):
+            if not item.is_file():
+                continue
+            rel = item.relative_to(workspace_dir)
+            parts = set(rel.parts)
+            if parts & cls.EXCLUDED_DIRS:
+                continue
+            if any(part.startswith(".") for part in rel.parts if part != ".gitignore"):
+                continue
+            if item.name == "app.db" or item.name.startswith(".env") or item.suffix.lower() in cls.EXCLUDED_SUFFIXES:
+                continue
+            files.append(item)
+        return files
+
     @classmethod
     def get_history_dir(cls, workspace_dir: Path) -> Path:
         history_dir = Path(workspace_dir) / ".history"
@@ -595,7 +619,7 @@ class CodeModificationEngine:
         plan_id: str,
     ) -> Dict[str, Any]:
         """
-        Create a complete timestamped snapshot of workspace files before modification.
+        Create a complete timestamped snapshot of workspace files (including subdirectories) before modification.
         """
         workspace_dir = Path(workspace_dir).resolve()
         history_dir = cls.get_history_dir(workspace_dir)
@@ -614,12 +638,14 @@ class CodeModificationEngine:
         snapshot_dir = history_dir / f"v{version}_{now_str}"
         snapshot_dir.mkdir(parents=True, exist_ok=True)
 
-        # Copy current project files into snapshot
+        # Copy current project files (including nested paths) into snapshot
         backed_up_files = []
-        for item in workspace_dir.iterdir():
-            if item.is_file() and not item.name.startswith(".") and item.name != "app.db":
-                shutil.copy2(item, snapshot_dir / item.name)
-                backed_up_files.append(item.name)
+        for item in cls.iter_workspace_files(workspace_dir):
+            rel = item.relative_to(workspace_dir)
+            dest = snapshot_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, dest)
+            backed_up_files.append(rel.as_posix())
 
         entry = {
             "version": version,
@@ -695,18 +721,19 @@ class CodeModificationEngine:
                     modified_files.append(filename)
 
             # 2. Syntax Validation Check
-            for f in workspace_dir.glob("*.py"):
-                if f.is_file():
+            for f in cls.iter_workspace_files(workspace_dir):
+                if f.suffix == ".py":
                     py_code = f.read_text(encoding="utf-8")
+                    rel_name = f.relative_to(workspace_dir).as_posix()
                     try:
-                        ast.parse(py_code, filename=f.name)
+                        ast.parse(py_code, filename=rel_name)
                     except SyntaxError as e:
-                        logger.error(f"Syntax validation failed in {f.name}: {e}. Triggering immediate rollback.")
+                        logger.error(f"Syntax validation failed in {rel_name}: {e}. Triggering immediate rollback.")
                         # Rollback from snapshot immediately
                         cls._restore_from_snapshot(workspace_dir, snapshot_dir)
                         return {
                             "success": False,
-                            "error": f"Code modification rejected: syntax error in {f.name}: {e}",
+                            "error": f"Code modification rejected: syntax error in {rel_name}: {e}",
                             "rolled_back": True,
                             "version": snapshot_version,
                         }
@@ -773,11 +800,14 @@ class CodeModificationEngine:
 
     @classmethod
     def _restore_from_snapshot(cls, workspace_dir: Path, snapshot_dir: Path):
-        """Restore all backed-up files from snapshot directory."""
+        """Restore all backed-up files (including nested directories) from snapshot directory."""
         if snapshot_dir.exists():
-            for item in snapshot_dir.iterdir():
+            for item in snapshot_dir.rglob("*"):
                 if item.is_file():
-                    shutil.copy2(item, workspace_dir / item.name)
+                    rel = item.relative_to(snapshot_dir)
+                    dest = workspace_dir / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(item, dest)
 
     @classmethod
     async def rollback(
@@ -830,18 +860,29 @@ class CodeModificationEngine:
         if db:
             from sqlalchemy import select
             from backend.models.project import ProjectFile
-            for item in snapshot_dir.iterdir():
+            for item in snapshot_dir.rglob("*"):
                 if item.is_file():
+                    rel_path = item.relative_to(snapshot_dir).as_posix()
                     text_val = item.read_text(encoding="utf-8")
                     res_f = await db.execute(
                         select(ProjectFile).where(
                             ProjectFile.project_id == project_id,
-                            ProjectFile.path == item.name,
+                            ProjectFile.path == rel_path,
                         )
                     )
                     existing_rec = res_f.scalar_one_or_none()
                     if existing_rec:
                         existing_rec.content = text_val
+                        existing_rec.version += 1
+                    else:
+                        ext = Path(rel_path).suffix.lstrip(".")
+                        db.add(ProjectFile(
+                            project_id=project_id,
+                            path=rel_path,
+                            content=text_val,
+                            language=ext or "text",
+                            version=1,
+                        ))
             await db.commit()
 
         # Restart running preview if active

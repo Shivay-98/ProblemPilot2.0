@@ -5,9 +5,11 @@ ONE PROMPT → LIVE RESEARCH → PROBLEM VALIDATION → OPPORTUNITY SELECTION �
 PROJECT DESIGN → BUILD → TEST → GITHUB → DEPLOY
 journey with live teaching, permissions, and cloud deployment.
 """
+import logging
 from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import select
 from pydantic import BaseModel, Field
 
@@ -18,6 +20,9 @@ from backend.models.project import Project, ProjectFile
 from backend.services.agent_orchestrator import AgentOrchestrator
 from backend.services.approval_engine import ApprovalEngine
 from backend.services.ai_teacher import AITeacher
+from backend.services.workspace_builder import WorkspaceGenerationError
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/orchestrator", tags=["orchestrator"])
 orchestrator = AgentOrchestrator()
@@ -93,8 +98,16 @@ async def start_prompt_journey(
     try:
         result = await orchestrator.execute_prompt_journey(db, user, body.prompt)
         return result
+    except HTTPException:
+        raise
+    except SQLAlchemyError as e:
+        await db.rollback()
+        logger.error("Prompt journey DB error: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail="Database error during prompt research journey.")
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Research journey failed: {str(e)}")
+        await db.rollback()
+        logger.error("Prompt journey failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=502, detail="Research journey encountered an upstream error. Please retry.")
 
 
 @router.post("/opportunities/refine")
@@ -117,9 +130,12 @@ async def refine_opportunities_endpoint(
             history=body.history,
             current_opportunities=body.current_opportunities,
         )
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"Opportunity refinement failed: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Refinement failed: {str(e)}")
+        await db.rollback()
+        logger.error("Opportunity refinement failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=502, detail="Failed to refine opportunities cleanly. Please retry.")
 
 
 @router.post("/projects/{project_id}/blueprint")
@@ -140,10 +156,14 @@ async def generate_blueprint(
             tech_stack=tech_stack,
             custom_instructions=custom_instructions,
         )
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        await db.rollback()
+        logger.error("Blueprint generation failed for %s: %s", project_id, e, exc_info=True)
+        raise HTTPException(status_code=500, detail="Blueprint generation failed cleanly; transaction rolled back.")
 
 
 @router.post("/projects/{project_id}/build")
@@ -166,10 +186,23 @@ async def build_project_workspace(
             use_ai=use_ai,
             custom_instructions=custom_instructions,
         )
+    except HTTPException:
+        raise
+    except WorkspaceGenerationError:
+        await db.rollback()
+        raise
     except ValueError as e:
-        raise HTTPException(status_code=404, detail=str(e))
+        await db.rollback()
+        msg = str(e)
+        status_code = 404 if "not found" in msg.lower() else 422
+        raise HTTPException(status_code=status_code, detail=msg)
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        await db.rollback()
+        logger.error("Workspace build failed for %s: %s", project_id, e, exc_info=True)
+        raise HTTPException(
+            status_code=500,
+            detail="Workspace build encountered an unexpected error. Existing files were preserved.",
+        )
 
 
 @router.post("/projects/{project_id}/test")
@@ -181,10 +214,14 @@ async def test_project_workspace(
     """Run automated verification tests in sandbox and return actual results."""
     try:
         return await orchestrator.test_workspace_stage(db, user, project_id)
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        await db.rollback()
+        logger.error("Workspace test failed for %s: %s", project_id, e, exc_info=True)
+        raise HTTPException(status_code=500, detail="Workspace test execution failed cleanly.")
 
 
 @router.post("/projects/{project_id}/teach")
