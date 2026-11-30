@@ -51,8 +51,14 @@ export interface TechStackSelection {
 }
 
 export interface ProjectFile {
+  id?: string;
   path: string;
+  name?: string;
   purpose?: string;
+  description?: string;
+  language?: string;
+  version?: number;
+  size_bytes?: number;
   content?: string;
 }
 

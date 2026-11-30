@@ -5,6 +5,7 @@ import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { api } from '@/lib/api';
 import { Project, ChatMessage } from '@/types';
+import WorkspaceEditor from '@/components/WorkspaceEditor';
 import {
   ArrowLeft,
   Layers,
@@ -2214,56 +2215,23 @@ export default function ProjectDetailsPage() {
         </div>
       )}
 
-      {/* Tab 3: Files Content */}
+      {/* Tab 3: Interactive Workspace File Editor */}
       {activeTab === 'files' && (
-        <div className="rounded-2xl border border-border-subtle bg-surface-300/70 p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <FileCode className="h-4 w-4 text-brand-400" />
-              <span className="text-xs font-bold text-white uppercase tracking-wider">
-                Workspace Source Files ({project.files?.length || 0})
-              </span>
-            </div>
-            <button
-              onClick={() => handleBuildWorkspace(true)}
-              disabled={Boolean(actionLoading)}
-              className="btn-press flex items-center gap-1.5 rounded-xl bg-brand-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-brand-500 shadow-sm"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>{actionLoading === 'build' ? 'Synthesizing...' : '⚡ Regenerate with AI'}</span>
-            </button>
-          </div>
-
-          {project.files && project.files.length > 0 ? (
-            <div className="space-y-3">
-              {project.files.map((f, idx) => (
-                <div key={idx} className="rounded-xl border border-border-subtle bg-surface-400/80 p-4">
-                  <div className="flex items-center justify-between mb-2">
-                    <span className="font-mono text-xs font-bold text-brand-300">{f.path}</span>
-                    <span className="text-[11px] text-slate-400">{f.purpose || 'Component'}</span>
-                  </div>
-                  {f.content && (
-                    <pre className="max-h-56 overflow-y-auto rounded-lg bg-black/60 p-3 font-mono text-[11px] text-slate-300">
-                      <code>{f.content}</code>
-                    </pre>
-                  )}
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="text-center py-8 text-xs text-slate-400 space-y-3">
-              <p>No files written to workspace yet.</p>
-              <button
-                onClick={() => handleBuildWorkspace(true)}
-                disabled={Boolean(actionLoading)}
-                className="btn-press inline-flex items-center gap-2 rounded-xl bg-brand-600 px-4 py-2 text-xs font-bold text-white hover:bg-brand-500"
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                <span>Synthesize Entire Codebase with AI Now</span>
-              </button>
-            </div>
-          )}
-        </div>
+        <WorkspaceEditor
+          projectId={projectId}
+          projectName={project.title || project.name || 'Workspace'}
+          initialFiles={project.files || []}
+          isBuilding={actionLoading === 'build'}
+          onBuildWithAI={() => handleBuildWorkspace(true)}
+          onWorkspaceMutated={async () => {
+            await loadData();
+            await loadChangeHistory();
+          }}
+          onPreviewReloaded={() => {
+            setPreviewKey((k) => k + 1);
+            loadPreviewStatus();
+          }}
+        />
       )}
 
       {/* Tab 4: Test & Verification Content */}
