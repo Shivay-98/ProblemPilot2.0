@@ -34,8 +34,8 @@ class ResearchSession(Base):
     providers_diagnostics: Mapped[dict] = mapped_column(JSON, default=dict)
     failover_occurred: Mapped[bool] = mapped_column(Boolean, default=False)
 
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
-    completed_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Relationships
     owner = relationship("User", back_populates="research_sessions")
@@ -85,7 +85,7 @@ class ResearchSource(Base):
     snippet: Mapped[str] = mapped_column(Text, default="")
     full_text: Mapped[str] = mapped_column(Text, default="")
     publication_date: Mapped[str] = mapped_column(String(50), nullable=True)
-    retrieved_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    retrieved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     relevance_score: Mapped[float] = mapped_column(Float, default=0.0)
     reliability: Mapped[str] = mapped_column(String(30), default="unassessed")  # high | medium | low | unassessed
     source_type: Mapped[str] = mapped_column(String(50), default="web")  # web | report | dataset | discussion | news
@@ -158,7 +158,7 @@ class ProblemCandidate(Base):
     status: Mapped[str] = mapped_column(String(20), default="identified")
     rank: Mapped[int] = mapped_column(Integer, default=0)
 
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     session = relationship("ResearchSession", back_populates="problems")
     project = relationship("Project", back_populates="problem", uselist=False)
@@ -220,7 +220,7 @@ class ResearchReport(Base):
     contradictions: Mapped[list] = mapped_column(JSON, default=list)
 
     report_data: Mapped[dict] = mapped_column(JSON, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     session = relationship("ResearchSession", back_populates="report")
 

@@ -39,8 +39,8 @@ class BenchmarkRun(Base):
     # Detailed report data stored as JSON
     report_data: Mapped[dict] = mapped_column(JSON, default=dict)
 
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
-    completed_at: Mapped[datetime] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Relationships
     owner = relationship("User")
@@ -94,7 +94,7 @@ class EvaluationResult(Base):
     blueprint_result: Mapped[dict] = mapped_column(JSON, default=dict)
     app_result: Mapped[dict] = mapped_column(JSON, default=dict)
 
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     benchmark_run = relationship("BenchmarkRun", back_populates="case_results")
 

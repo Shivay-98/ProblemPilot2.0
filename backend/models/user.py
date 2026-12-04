@@ -16,8 +16,8 @@ class User(Base):
     hashed_password: Mapped[str] = mapped_column(String(255), nullable=False)
     full_name: Mapped[str] = mapped_column(String(255), default="")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc))
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 
     # Operating mode preference: autonomous | guided | hybrid
     operating_mode: Mapped[str] = mapped_column(String(20), default="hybrid")
@@ -38,7 +38,7 @@ class User(Base):
     # GitHub integration
     github_access_token: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     github_username: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
-    github_connected_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    github_connected_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     github_oauth_state: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
 
     def set_github_token(self, token: Optional[str]):

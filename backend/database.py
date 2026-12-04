@@ -27,6 +27,7 @@ def normalize_database_url(raw_url: str) -> tuple[str, dict]:
         parsed = urlparse(url)
         qs = parse_qs(parsed.query, keep_blank_values=True)
         sslmode_vals = qs.pop("sslmode", None)
+        qs.pop("channel_binding", None)  # asyncpg does not accept libpq's channel_binding kwarg
         if sslmode_vals:
             mode = sslmode_vals[0].lower()
             if mode in ("require", "verify-ca", "verify-full"):
@@ -91,7 +92,7 @@ async def get_db() -> AsyncSession:
 async def init_db():
     """Create all tables, migrate schema additions, and seed default workspace user on startup."""
     async with engine.begin() as conn:
-        from backend.models import user, project, research, approval, audit, deployment, benchmark  # noqa
+        from backend.models import user, project, research, approval, audit, deployment, benchmark, usage  # noqa
         await conn.run_sync(Base.metadata.create_all)
 
         # Automatic lightweight schema migration for existing SQLite databases
