@@ -11,7 +11,7 @@ ENV BACKEND_URL=http://127.0.0.1:8000 \
     NEXT_TELEMETRY_DISABLED=1
 RUN npm run build && npm prune --omit=dev
 
-# Stage 2: Unified Single-Container Runtime (Nginx :7860 -> Next.js :3000 & FastAPI :8000)
+# Stage 2: Unified Single-Container Runtime (Nginx :${PORT:-10000} -> Next.js :3000 & FastAPI :8000)
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -26,7 +26,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     EXECUTION_MODE=docker \
     BACKEND_URL=http://127.0.0.1:8000 \
     HOST=0.0.0.0 \
-    PORT=7860
+    PORT=10000
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     nodejs \
@@ -58,9 +58,9 @@ RUN mkdir -p /app/data/sandboxes /app/data/deployments \
 
 USER 1000
 
-EXPOSE 7860
+EXPOSE 10000
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=45s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:7860/api/health || exit 1
+    CMD sh -c 'curl -fsS "http://127.0.0.1:${PORT:-10000}/api/health" || exit 1'
 
 CMD ["python", "/app/docker/entrypoint.py"]
