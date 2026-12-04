@@ -106,10 +106,11 @@ async def search_google_custom(query: str, num_results: int = 10) -> list[dict]:
 
 async def search_serper(query: str, num_results: int = 10) -> list[dict]:
     """Search using Serper.dev API."""
-    if not settings.SEARCH_API_KEY:
+    api_key = settings.effective_serper_key
+    if not api_key:
         return []
     url = "https://google.serper.dev/search"
-    headers = {"X-API-KEY": settings.SEARCH_API_KEY, "Content-Type": "application/json"}
+    headers = {"X-API-KEY": api_key, "Content-Type": "application/json"}
     async with httpx.AsyncClient(timeout=15) as client:
         resp = await client.post(url, headers=headers, json={"q": query, "num": num_results})
         resp.raise_for_status()
@@ -127,10 +128,11 @@ async def search_serper(query: str, num_results: int = 10) -> list[dict]:
 
 async def search_brave(query: str, num_results: int = 10) -> list[dict]:
     """Search using Brave Search API."""
-    if not settings.SEARCH_API_KEY:
+    api_key = settings.effective_brave_key
+    if not api_key:
         return []
     url = "https://api.search.brave.com/res/v1/web/search"
-    headers = {"Accept": "application/json", "X-Subscription-Token": settings.SEARCH_API_KEY}
+    headers = {"Accept": "application/json", "X-Subscription-Token": api_key}
     params = {"q": query, "count": num_results}
     async with httpx.AsyncClient(timeout=15) as client:
         resp = await client.get(url, headers=headers, params=params)
@@ -197,13 +199,27 @@ async def fetch_page_content(url: str, max_chars: int = 15000) -> dict:
 
 # ── AI Analysis ──────────────────────────────────────────────────────────────
 
-async def analyze_with_ai(prompt: str, system_prompt: Optional[str] = None, temperature: float = 0.5) -> Optional[str]:
-    """Send a prompt to the configured AI provider and get a response."""
-    if not settings.ai_configured:
-        logger.warning("AI provider not configured")
-        return None
+from contextvars import ContextVar
 
-    sys_msg = system_prompt or "You are an elite software architect and opportunity discovery engine. Return accurate, high-quality, strictly formatted output without conversational filler."
+_last_ai_status: ContextVar[Dict[str, Any]] = ContextVar(
+    "last_ai_status",
+    default={"status": "idle", "provider": None, "http_status": None, "detail": None},
+)
+
+
+def get_last_ai_status() -> Dict[str, Any]:
+    """Return structured classification of the most recent AI provider invocation."""
+    return dict(_last_ai_status.get())
+
+
+def _set_ai_status(status: str, provider: Optional[str], http_status: Optional[int] = None, detail: Optional[str] = None) -> None:
+    _last_ai_status.set({
+        "status": status,
+        "provider": provider,
+        "http_status": http_status,
+        "detail": detail,
+    })
+
 
 async def _call_google_ai_studio(prompt: str, sys_msg: Optional[str] = None, temperature: float = 0.3) -> Optional[str]:
     """Call Google AI Studio (Gemini) API directly via REST or via SDK."""
@@ -262,21 +278,29 @@ async def _call_google_ai_studio(prompt: str, sys_msg: Optional[str] = None, tem
     return None
 
 
-async def analyze_with_ai(prompt: str, system_prompt: Optional[str] = None, temperature: float = 0.3) -> Optional[str]:
+async def analyze_with_ai(
+    prompt: str,
+    system_prompt: Optional[str] = None,
+    temperature: float = 0.3,
+    max_tokens: int = 2048,
+) -> Optional[str]:
     """Execute analysis via configured AI provider (OpenRouter, Google AI Studio, or Anthropic)."""
     if not settings.ai_configured:
         logger.warning("AI provider not configured")
+        _set_ai_status("not_configured", settings.AI_PROVIDER, detail="No AI provider API key configured")
         return None
 
     sys_msg = system_prompt or "You are an elite software architect and opportunity discovery engine. Return accurate, high-quality, strictly formatted output without conversational filler."
+    bounded_max_tokens = max(128, min(int(max_tokens or 2048), 4096))
 
     try:
         # If explicitly Google AI Studio or only Google API key provided
         if settings.AI_PROVIDER == "google" or (settings.effective_google_api_key and not settings.OPENROUTER_API_KEY):
             res_text = await _call_google_ai_studio(prompt, sys_msg=sys_msg, temperature=temperature)
             if res_text:
+                _set_ai_status("ok", "google", 200)
                 return res_text
-            # If Google failed, try openrouter fallback if available
+            _set_ai_status("provider_error", "google", detail="Google AI Studio returned empty response")
             if settings.OPENROUTER_API_KEY:
                 logger.info("Google AI Studio did not return content, attempting OpenRouter fallback...")
 
@@ -298,26 +322,41 @@ async def analyze_with_ai(prompt: str, system_prompt: Optional[str] = None, temp
                             {"role": "user", "content": prompt},
                         ],
                         "temperature": temperature,
+                        "max_tokens": bounded_max_tokens,
                     },
                 )
                 if res.status_code == 200:
                     data = res.json()
                     choices = data.get("choices", [])
                     if choices:
+                        _set_ai_status("ok", "openrouter", 200)
                         return choices[0].get("message", {}).get("content", "")
-                elif res.status_code in (401, 402):
-                    logger.error(f"OpenRouter API error {res.status_code}. Attempting Google AI Studio fallback if available...")
-                    if settings.effective_google_api_key:
-                        google_res = await _call_google_ai_studio(prompt, sys_msg=sys_msg, temperature=temperature)
-                        if google_res:
-                            return google_res
+                    _set_ai_status("empty_response", "openrouter", 200, "No completion choices returned")
+                elif res.status_code == 401:
+                    _set_ai_status("auth_error", "openrouter", 401, "Invalid OpenRouter API key")
+                    logger.error("OpenRouter authentication error (HTTP 401); skipping retries.")
+                elif res.status_code == 402:
+                    _set_ai_status("credits_exhausted", "openrouter", 402, "OpenRouter credit or token budget exceeded")
+                    logger.error("OpenRouter credit/budget limit (HTTP 402); skipping retries.")
+                elif res.status_code == 429:
+                    _set_ai_status("rate_limited", "openrouter", 429, "OpenRouter rate limit exceeded")
+                    logger.warning("OpenRouter rate limit (HTTP 429); skipping retries.")
                 else:
+                    _set_ai_status("provider_error", "openrouter", res.status_code, res.text[:200])
                     logger.error(f"OpenRouter API returned status {res.status_code}: {res.text[:200]}")
 
-            # Fallback to Google AI Studio if OpenRouter was tried but returned nothing
+                if res.status_code in (401, 402, 429) and settings.effective_google_api_key:
+                    logger.info("Attempting Google AI Studio fallback...")
+                    google_res = await _call_google_ai_studio(prompt, sys_msg=sys_msg, temperature=temperature)
+                    if google_res:
+                        _set_ai_status("ok", "google", 200)
+                        return google_res
+
+            # Fallback to Google AI Studio if OpenRouter failed with other non-200 status
             if settings.effective_google_api_key:
                 google_res = await _call_google_ai_studio(prompt, sys_msg=sys_msg, temperature=temperature)
                 if google_res:
+                    _set_ai_status("ok", "google", 200)
                     return google_res
 
         elif settings.AI_PROVIDER == "anthropic":
@@ -325,19 +364,28 @@ async def analyze_with_ai(prompt: str, system_prompt: Optional[str] = None, temp
             client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
             response = client.messages.create(
                 model="claude-sonnet-4-20250514",
-                max_tokens=4096,
+                max_tokens=bounded_max_tokens,
                 messages=[{"role": "user", "content": prompt}],
             )
+            _set_ai_status("ok", "anthropic", 200)
             return response.content[0].text
+    except httpx.TimeoutException as e:
+        _set_ai_status("timeout", settings.AI_PROVIDER, detail=str(e))
+        logger.warning(f"AI provider request timed out: {e}")
     except Exception as e:
+        _set_ai_status("provider_error", settings.AI_PROVIDER, detail=str(e)[:200])
         logger.error(f"AI analysis failed: {e}")
         # Final safety fallback to Google AI Studio if available
         if settings.effective_google_api_key:
             try:
-                return await _call_google_ai_studio(prompt, sys_msg=sys_msg, temperature=temperature)
+                google_res = await _call_google_ai_studio(prompt, sys_msg=sys_msg, temperature=temperature)
+                if google_res:
+                    _set_ai_status("ok", "google", 200)
+                    return google_res
             except Exception:
                 pass
         return None
+    return None
 
 
 # ── Problem Extraction Prompt ────────────────────────────────────────────────

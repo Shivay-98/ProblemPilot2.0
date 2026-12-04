@@ -127,13 +127,14 @@ async def run_all_tests():
         build_res = await client.post(f"/api/orchestrator/projects/{project_id}/build", headers=auth_headers)
         assert build_res.status_code == 200
         bdata = build_res.json()
+        b_files = bdata.get("files") or []
         assert "files_generated" in bdata
-        assert "server.py" in bdata["files_generated"]
-        assert "test_suite.py" in bdata["files_generated"]
-        assert "index.html" in bdata["files_generated"]
-        assert "styles.css" in bdata["files_generated"]
-        assert "app.js" in bdata["files_generated"]
-        logger.info(f"✓ Workspace built with {len(bdata['files_generated'])} files at {bdata['workspace_dir']}")
+        assert "server.py" in b_files
+        assert "test_suite.py" in b_files
+        assert "index.html" in b_files
+        assert "styles.css" in b_files
+        assert "app.js" in b_files
+        logger.info(f"✓ Workspace built with {len(b_files)} files at {bdata['workspace_dir']}")
 
         # Verify files via API
         files_res = await client.get(f"/api/orchestrator/projects/{project_id}/files", headers=auth_headers)

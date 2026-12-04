@@ -53,6 +53,7 @@ const API = {
 
         const config = {
             ...options,
+            credentials: 'include',
             headers,
         };
 
@@ -128,6 +129,17 @@ const API = {
     async getMe() {
         const data = await this.request('/api/auth/me');
         return data.user || data;
+    },
+
+    async logout() {
+        try {
+            await this.request('/api/auth/logout', { method: 'POST' });
+        } catch {
+            // Ignore if already expired
+        } finally {
+            this.setToken(null);
+            this.setUser(null);
+        }
     },
 
     async updateSettings(settings) {

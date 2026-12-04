@@ -64,9 +64,12 @@ export default function IntegrationsPage() {
 
   const handleConnectGitHub = async () => {
     try {
-      const data = await api.authorizeGitHub();
-      if (data && data.authorization_url) {
-        window.location.href = data.authorization_url;
+      const data: any = await api.authorizeGitHub();
+      const targetUrl = data?.authorization_url || data?.auth_url;
+      if (targetUrl) {
+        window.location.href = targetUrl;
+      } else {
+        alert(data?.error || 'GitHub authorization URL unavailable.');
       }
     } catch (err: any) {
       alert(`GitHub OAuth failed: ${err.message}`);
@@ -249,7 +252,7 @@ export default function IntegrationsPage() {
       {testResult && (
         <div className="rounded-2xl border border-border-subtle bg-surface-300 p-4 shadow-lg flex items-start justify-between gap-4">
           <div className="flex items-start gap-3">
-            {testResult.data.connected || testResult.data.valid ? (
+            {testResult.data.connected || testResult.data.valid || testResult.data.verified ? (
               <CheckCircle2 className="h-5 w-5 text-accent-emerald shrink-0 mt-0.5" />
             ) : (
               <AlertCircle className="h-5 w-5 text-accent-rose shrink-0 mt-0.5" />
@@ -260,6 +263,7 @@ export default function IntegrationsPage() {
               </div>
               <div className="text-xs text-slate-300 mt-1">
                 {testResult.data.message ||
+                  testResult.data.error ||
                   (testResult.data.connected
                     ? `Connected as @${testResult.data.username}. Repos: ${testResult.data.public_repos || 0}.`
                     : 'Credentials verification unconfirmed.')}
@@ -524,17 +528,21 @@ export default function IntegrationsPage() {
                       )}
                     </td>
                     <td className="py-3 px-3">
-                      <a
-                        href={dep.deployment_url || '#'}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-brand-300 hover:underline flex items-center gap-1"
-                      >
-                        <span className="truncate max-w-[200px]">
-                          {dep.deployment_url || 'https://problempilot-demo.vercel.app'}
-                        </span>
-                        <ExternalLink className="h-3 w-3 shrink-0" />
-                      </a>
+                      {dep.deploy_url || dep.deployment_url ? (
+                        <a
+                          href={dep.deploy_url || dep.deployment_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-brand-300 hover:underline flex items-center gap-1"
+                        >
+                          <span className="truncate max-w-[200px]">
+                            {dep.deploy_url || dep.deployment_url}
+                          </span>
+                          <ExternalLink className="h-3 w-3 shrink-0" />
+                        </a>
+                      ) : (
+                        <span className="text-slate-500">Not published</span>
+                      )}
                     </td>
                     <td className="py-3 px-3 text-slate-400 font-sans">
                       {dep.created_at ? new Date(dep.created_at).toLocaleDateString() : 'Recent'}

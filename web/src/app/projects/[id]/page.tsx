@@ -45,6 +45,7 @@ import {
   Undo2,
   Activity,
   Eye,
+  Github,
 } from 'lucide-react';
 
 export default function ProjectDetailsPage() {
@@ -126,6 +127,12 @@ export default function ProjectDetailsPage() {
   const [teachLevel, setTeachLevel] = useState('interview_prep');
   const [teachLoading, setTeachLoading] = useState(false);
   const [teachExplanation, setTeachExplanation] = useState<any>(null);
+
+  // GitHub & Cloud Deploy State
+  const [showPublishModal, setShowPublishModal] = useState(false);
+  const [githubRepoName, setGithubRepoName] = useState('');
+  const [githubPrivate, setGithubPrivate] = useState(true);
+  const [deployProvider, setDeployProvider] = useState<'vercel' | 'render' | 'docker'>('vercel');
 
   const stages = [
     { key: 'discover', label: '1. Discover' },
@@ -663,17 +670,57 @@ export default function ProjectDetailsPage() {
     }
   };
 
-  const handleDeploy = async () => {
+  const handleDeploy = async (providerOverride?: 'vercel' | 'render' | 'docker') => {
+    const prov = providerOverride || deployProvider;
     setActionLoading('deploy');
     setActionResult(null);
     try {
-      const res = await api.deployCloud(projectId, 'vercel');
-      setActionResult(
-        `Cloud deployment manifest generated. URL: ${res.deployment_url || 'https://problempilot-demo.vercel.app'}`
-      );
+      const res = await api.deployCloud(projectId, prov);
+      if (res.approval_required) {
+        setActionResult(
+          `⚠️ Cloud deployment to ${prov.toUpperCase()} requires explicit user approval. Approve the pending gate under 'Approvals' and retry Deploy.`
+        );
+      } else if (res.success === false) {
+        setActionResult(
+          `Deployment blocked or failed (${prov}): ${res.error || 'Provider credentials missing or rejected.'}`
+        );
+      } else {
+        const liveUrl = res.deploy_url || res.deployment_url;
+        setActionResult(
+          liveUrl
+            ? `✓ Deployed to ${prov.toUpperCase()}: ${liveUrl}`
+            : `✓ Manifests generated for ${prov.toUpperCase()} (${(res.manifests_generated || []).join(', ')}).`
+        );
+      }
       await loadData();
     } catch (err: any) {
-      setActionResult(`Deploy status: ${err.message}`);
+      setActionResult(`Deploy error: ${err.message}`);
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handlePublishGitHub = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setActionLoading('github');
+    setActionResult(null);
+    try {
+      const targetRepo = githubRepoName.trim() || (project?.name || 'problempilot-app').toLowerCase().replace(/[^a-z0-9-_]/g, '-');
+      const res = await api.syncGitHub(projectId, '', targetRepo, githubPrivate);
+      if (res.approval_required) {
+        setShowPublishModal(false);
+        setActionResult(
+          `⚠️ GitHub repository push requires explicit user approval. Approve the request under 'Approvals', then re-run Publish to GitHub.`
+        );
+      } else if (res.success) {
+        setShowPublishModal(false);
+        setActionResult(`✓ Pushed to GitHub: ${res.repo_url || res.full_name}`);
+        await loadData();
+      } else {
+        setActionResult(`GitHub sync failed: ${res.error || res.message || 'Unknown error'}`);
+      }
+    } catch (err: any) {
+      setActionResult(`GitHub publish error: ${err.message}`);
     } finally {
       setActionLoading(null);
     }
@@ -791,13 +838,38 @@ export default function ProjectDetailsPage() {
             </button>
 
             <button
-              onClick={handleDeploy}
+              onClick={() => {
+                setGithubRepoName(project.github_repo_name || (project.name || 'problempilot-app').toLowerCase().replace(/[^a-z0-9-_]/g, '-'));
+                setShowPublishModal(true);
+              }}
               disabled={Boolean(actionLoading)}
-              className="btn-press flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-brand-600 to-accent-purple px-4 py-2 text-xs font-bold text-white shadow-md hover:from-brand-500 hover:to-accent-purple/90 disabled:opacity-50"
+              className="btn-press flex items-center gap-1.5 rounded-xl border border-slate-600/60 bg-surface-400 px-3.5 py-2 text-xs font-bold text-white hover:bg-surface-300 disabled:opacity-50"
+              title="Create repository & push verified source code to GitHub"
             >
-              <CloudUpload className="h-3.5 w-3.5" />
-              <span>{actionLoading === 'deploy' ? 'Deploying...' : 'Deploy'}</span>
+              <Github className="h-3.5 w-3.5" />
+              <span>{actionLoading === 'github' ? 'Pushing...' : project.github_repo_url ? 'Sync GitHub' : 'Push GitHub'}</span>
             </button>
+
+            <div className="flex items-center rounded-xl border border-brand-500/40 bg-surface-400/70 p-0.5">
+              <select
+                value={deployProvider}
+                onChange={(e) => setDeployProvider(e.target.value as 'vercel' | 'render' | 'docker')}
+                aria-label="Deployment provider"
+                className="bg-transparent px-2 py-1.5 text-[11px] font-semibold text-slate-200 focus:outline-none"
+              >
+                <option value="vercel" className="bg-surface-400">Vercel</option>
+                <option value="render" className="bg-surface-400">Render</option>
+                <option value="docker" className="bg-surface-400">Docker</option>
+              </select>
+              <button
+                onClick={() => handleDeploy()}
+                disabled={Boolean(actionLoading)}
+                className="btn-press flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-brand-600 to-accent-purple px-3.5 py-1.5 text-xs font-bold text-white shadow-md hover:from-brand-500 hover:to-accent-purple/90 disabled:opacity-50"
+              >
+                <CloudUpload className="h-3.5 w-3.5" />
+                <span>{actionLoading === 'deploy' ? 'Deploying...' : 'Deploy'}</span>
+              </button>
+            </div>
 
             <button
               onClick={handleDownloadZip}
@@ -829,6 +901,68 @@ export default function ProjectDetailsPage() {
           <button onClick={() => setActionResult(null)} className="text-slate-400 hover:text-white text-sm">
             &times;
           </button>
+        </div>
+      )}
+
+      {/* GitHub Publish Modal */}
+      {showPublishModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <form
+            onSubmit={handlePublishGitHub}
+            className="w-full max-w-md rounded-2xl border border-border-subtle bg-surface-300 p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Github className="h-5 w-5 text-white" />
+                <h3 className="text-sm font-bold text-white">Publish Codebase to GitHub</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPublishModal(false)}
+                className="text-slate-400 hover:text-white text-sm"
+              >
+                &times;
+              </button>
+            </div>
+            <p className="text-xs text-slate-300">
+              Secret scanning runs automatically before commit. Requires a connected GitHub OAuth account and human approval.
+            </p>
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-400 mb-1">Repository Name</label>
+              <input
+                type="text"
+                value={githubRepoName}
+                onChange={(e) => setGithubRepoName(e.target.value)}
+                required
+                className="w-full rounded-xl border border-border-subtle bg-surface-400 px-3 py-2 text-xs text-white focus:outline-none focus:border-brand-500"
+              />
+            </div>
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={githubPrivate}
+                onChange={(e) => setGithubPrivate(e.target.checked)}
+                className="rounded border-border-subtle bg-surface-400"
+              />
+              <span>Create as Private repository (recommended)</span>
+            </label>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowPublishModal(false)}
+                className="rounded-xl border border-border-subtle bg-surface-400 px-4 py-2 text-xs font-semibold text-slate-300 hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={actionLoading === 'github'}
+                className="rounded-xl bg-brand-600 px-4 py-2 text-xs font-bold text-white hover:bg-brand-500 disabled:opacity-50"
+              >
+                {actionLoading === 'github' ? 'Scanning & Pushing...' : 'Scan Secrets & Push'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

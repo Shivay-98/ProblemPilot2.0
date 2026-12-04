@@ -75,15 +75,30 @@ class WorkspaceBuilder:
         tech_stack: Optional[Dict[str, Any]] = None,
         custom_instructions: Optional[str] = None,
     ) -> Dict[str, str]:
+        """Generate source code via LLM when available, falling back deterministically."""
+        files, _ = await cls._generate_project_source_files_with_ai_meta(
+            project_name=project_name,
+            blueprint=blueprint,
+            tech_stack=tech_stack,
+            custom_instructions=custom_instructions,
+        )
+        return files
+
+    @classmethod
+    async def _generate_project_source_files_with_ai_meta(
+        cls,
+        project_name: str,
+        blueprint: Dict[str, Any],
+        tech_stack: Optional[Dict[str, Any]] = None,
+        custom_instructions: Optional[str] = None,
+    ) -> tuple[Dict[str, str], bool]:
         """
-        Generate complete, fully customized production source code using AI LLM.
-        Directly translates the project blueprint, database schema, API contracts,
-        and custom tech stack into real, functioning files.
-        Falls back to dynamic blueprint template generator if AI is not configured or errors.
+        Generate source code using AI LLM and return (files_dict, ai_succeeded).
+        Falls back to deterministic blueprint synthesizer if AI is unconfigured or fails.
         """
         if not settings.ai_configured:
             logger.info("AI provider not configured, falling back to blueprint code synthesizer.")
-            return cls.generate_project_source_files(project_name, blueprint)
+            return cls.generate_project_source_files(project_name, blueprint), False
 
         clean_title = (project_name or "Autonomous System").replace("'", "").strip()
         desc = blueprint.get("detailed_context", blueprint.get("problem_statement", "")).strip()
@@ -175,14 +190,14 @@ Return ONLY the raw JSON object. No explanations outside JSON."""
                             files_dict[required_key] = fallback_files[required_key]
 
                     logger.info(f"AI successfully generated {len(files_dict)} tailored source files.")
-                    return files_dict
+                    return files_dict, True
                 else:
                     logger.warning(f"AI response did not yield valid file dictionary: {str(ai_res)[:200]}")
         except Exception as e:
             logger.error(f"AI source code synthesis failed: {e}", exc_info=True)
 
         logger.info("Falling back to deterministic dynamic blueprint code generation.")
-        return cls.generate_project_source_files(project_name, blueprint)
+        return cls.generate_project_source_files(project_name, blueprint), False
 
     async def build_and_persist_workspace(
         self,
@@ -199,8 +214,9 @@ Return ONLY the raw JSON object. No explanations outside JSON."""
         Uses AI-powered synthesis when use_ai is True and AI is configured.
         """
         workspace_dir = self.get_workspace_dir(project_id, project_name)
+        ai_generated = False
         if use_ai and settings.ai_configured:
-            files = await self.generate_project_source_files_with_ai(
+            files, ai_generated = await self._generate_project_source_files_with_ai_meta(
                 project_name=project_name,
                 blueprint=blueprint,
                 tech_stack=tech_stack,
@@ -268,7 +284,7 @@ Return ONLY the raw JSON object. No explanations outside JSON."""
             "workspace_dir": str(workspace_dir),
             "files_written": list(files.keys()),
             "total_files": len(files),
-            "ai_generated": bool(use_ai and settings.ai_configured),
+            "ai_generated": ai_generated,
         }
 
     @staticmethod
@@ -379,12 +395,15 @@ Return ONLY the raw JSON object. No explanations outside JSON."""
                 ])
             test_file.write_text("\n".join(test_content), encoding="utf-8")
 
-        # Execute pytest synchronously in a background worker thread to prevent Windows subprocess deadlocks
+        # Execute pytest synchronously in a background worker thread with sanitized environment (no host secrets)
         def _exec_pytest(wdir: Path) -> Dict[str, Any]:
+            from backend.services.execution_engine import ExecutionEngine
+            sanitized_env = ExecutionEngine.sanitize_environment(port=0, workspace_dir=wdir)
             try:
                 res = subprocess.run(
                     [sys.executable, "-m", "pytest", "test_suite.py", "-v"],
                     cwd=str(wdir),
+                    env=sanitized_env,
                     capture_output=True,
                     text=True,
                     timeout=45,

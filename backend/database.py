@@ -1,20 +1,63 @@
 """
 Problem2Project AI — Database Setup (Async SQLAlchemy + SQLite)
 """
+import logging
+from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.orm import DeclarativeBase
 from backend.config import settings
 
+logger = logging.getLogger(__name__)
+
+
+def normalize_database_url(raw_url: str) -> tuple[str, dict]:
+    """
+    Normalize DATABASE_URL for async SQLAlchemy drivers (aiosqlite / asyncpg).
+    Handles postgres://, postgresql://, and sslmode query args safely for asyncpg.
+    Returns (normalized_url, extra_connect_args).
+    """
+    url = (raw_url or "").strip()
+    if url.startswith("postgres://"):
+        url = "postgresql+asyncpg://" + url[len("postgres://"):]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql://"):]
+
+    extra_connect_args: dict = {}
+    if url.startswith("postgresql+asyncpg://") and "?" in url:
+        parsed = urlparse(url)
+        qs = parse_qs(parsed.query, keep_blank_values=True)
+        sslmode_vals = qs.pop("sslmode", None)
+        if sslmode_vals:
+            mode = sslmode_vals[0].lower()
+            if mode in ("require", "verify-ca", "verify-full"):
+                extra_connect_args["ssl"] = "require"
+        new_query = urlencode({k: v[0] for k, v in qs.items()})
+        url = urlunparse(parsed._replace(query=new_query))
+    return url, extra_connect_args
+
+
+async def close_db():
+    """Cleanly dispose database connection pool on application shutdown."""
+    await engine.dispose()
+
 
 settings.setup_directories()
 
-db_url = settings.DATABASE_URL or f"sqlite+aiosqlite:///{(settings.DATA_DIR / 'problem2project.db').as_posix()}"
+raw_db_url = settings.DATABASE_URL or f"sqlite+aiosqlite:///{(settings.DATA_DIR / 'problem2project.db').as_posix()}"
+db_url, pg_connect_args = normalize_database_url(raw_db_url)
 
-engine = create_async_engine(
-    db_url,
-    echo=settings.DEBUG,
-    connect_args={"check_same_thread": False},  # SQLite specific
-)
+is_sqlite = db_url.startswith("sqlite")
+engine_kwargs: dict = {"echo": settings.DEBUG}
+if is_sqlite:
+    engine_kwargs["connect_args"] = {"check_same_thread": False}
+else:
+    engine_kwargs["pool_pre_ping"] = True
+    engine_kwargs["pool_size"] = 5
+    engine_kwargs["max_overflow"] = 10
+    if pg_connect_args:
+        engine_kwargs["connect_args"] = pg_connect_args
+
+engine = create_async_engine(db_url, **engine_kwargs)
 
 AsyncSessionLocal = async_sessionmaker(
     engine,
@@ -53,6 +96,8 @@ async def init_db():
 
         # Automatic lightweight schema migration for existing SQLite databases
         def _migrate_schema(connection):
+            if not is_sqlite:
+                return
             try:
                 # Check approvals table columns
                 res = connection.exec_driver_sql("PRAGMA table_info(approvals)").fetchall()
@@ -130,7 +175,7 @@ async def init_db():
                 # Remove legacy hardcoded development user from disk database
                 connection.exec_driver_sql("DELETE FROM users WHERE email = 'developer@problempilot.ai' AND id = 'default-dev-user-0001'")
             except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning("Schema migration warning: %s", e)
+                logger.error("SQLite schema migration failed: %s", e)
+                raise
 
         await conn.run_sync(_migrate_schema)

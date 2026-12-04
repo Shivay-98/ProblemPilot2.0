@@ -1,0 +1,42 @@
+# Secrets & Local Environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+
+# Git & Metadata
+.git
+.gitignore
+.claudeignore
+CLAUDE.md
+
+# Local Virtualenvs & Caches
+venv/
+.venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local User Data, SQLite DBs & Sandboxes
+data/
+*.db
+*.sqlite
+*.sqlite3
+scratch/
+*.log
+
+# Node build outputs (rebuilt cleanly in container Stage 1)
+web/node_modules/
+web/.next/
+web/out/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

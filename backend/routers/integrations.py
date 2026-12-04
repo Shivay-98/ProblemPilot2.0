@@ -4,11 +4,12 @@ Manages external integrations: GitHub OAuth lifecycle, token encryption at rest,
 Vercel and Render cloud verification, and deployment history tracking.
 """
 import logging
+import urllib.parse
 from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, desc
+from sqlalchemy import select, desc, update
 
 from backend.database import get_db, safe_iso
 from backend.routers.auth import get_user_from_token, get_optional_user
@@ -95,6 +96,8 @@ async def authorize_github(
     await db.commit()
 
     oauth_info = GitHubService.get_oauth_authorization_url(csrf_state)
+    if oauth_info.get("auth_url"):
+        oauth_info["authorization_url"] = oauth_info["auth_url"]
     return oauth_info
 
 
@@ -111,9 +114,9 @@ async def github_oauth_callback(
     and persist credentials securely encrypted at rest.
     """
     if error:
-        err_msg = error_description or error
-        logger.warning(f"GitHub OAuth reported error: {err_msg}")
-        return RedirectResponse(url=f"/#/integrations?github_error={err_msg}")
+        err_msg = urllib.parse.quote(error_description or error)
+        logger.warning(f"GitHub OAuth reported error: {error}")
+        return RedirectResponse(url=f"{settings.FRONTEND_URL.rstrip('/')}/integrations?github_error={err_msg}")
 
     if not code or not state:
         raise HTTPException(status_code=400, detail="Missing required OAuth callback parameters (code/state).")
@@ -122,30 +125,39 @@ async def github_oauth_callback(
     valid_user_id = verify_oauth_state(state)
     if not valid_user_id:
         logger.warning("GitHub OAuth callback rejected: Invalid or expired HMAC state token.")
-        return RedirectResponse(url="/#/integrations?github_error=invalid_state")
+        return RedirectResponse(url=f"{settings.FRONTEND_URL.rstrip('/')}/integrations?github_error=invalid_state")
 
-    # Locate user matching the verified state
+    # Atomically consume single-use state token to prevent concurrent OAuth replay attacks
+    consume_stmt = (
+        update(User)
+        .where(User.id == valid_user_id, User.github_oauth_state == state)
+        .values(github_oauth_state=None)
+    )
+    consume_res = await db.execute(consume_stmt)
+    if consume_res.rowcount == 0:
+        logger.warning("GitHub OAuth state mismatch or already consumed (replay blocked).")
+        return RedirectResponse(url=f"{settings.FRONTEND_URL.rstrip('/')}/integrations?github_error=state_mismatch")
+
     result = await db.execute(select(User).where(User.id == valid_user_id))
     user = result.scalar_one_or_none()
-    if not user or user.github_oauth_state != state:
-        logger.warning("GitHub OAuth state mismatch in database.")
-        return RedirectResponse(url="/#/integrations?github_error=state_mismatch")
+    if not user:
+        return RedirectResponse(url=f"{settings.FRONTEND_URL.rstrip('/')}/integrations?github_error=user_not_found")
 
     # Exchange code for access token
     exchange_res = await GitHubService.exchange_code_for_token(code)
     if not exchange_res.get("success"):
         logger.error(f"GitHub token exchange failure: {exchange_res.get('error')}")
-        return RedirectResponse(url="/#/integrations?github_error=exchange_failed")
+        await db.commit()
+        return RedirectResponse(url=f"{settings.FRONTEND_URL.rstrip('/')}/integrations?github_error=exchange_failed")
 
     access_token = exchange_res.get("access_token")
     user_info = exchange_res.get("user", {})
 
     from datetime import datetime, timezone
-    # Store token securely encrypted at rest using AES-256/Fernet
+    # Store token securely encrypted at rest using Fernet (fail-closed)
     user.set_github_token(access_token)
     user.github_username = user_info.get("username", "")
     user.github_connected_at = datetime.now(timezone.utc)
-    user.github_oauth_state = None  # Consume single-use state token
 
     log = AuditLog(
         user_id=user.id,
@@ -156,7 +168,7 @@ async def github_oauth_callback(
     db.add(log)
     await db.commit()
 
-    return RedirectResponse(url="/#/integrations?github_connected=true")
+    return RedirectResponse(url=f"{settings.FRONTEND_URL.rstrip('/')}/integrations?github_connected=true")
 
 
 @router.get("/github/test")
@@ -262,3 +274,53 @@ async def list_deployment_history(
     res = await db.execute(query)
     deployments = res.scalars().all()
     return {"deployments": [d.to_dict() for d in deployments]}
+
+
+@router.post("/deployments/{deployment_id}/rollback")
+async def rollback_cloud_deployment(
+    deployment_id: str,
+    user: User = Depends(get_user_from_token),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Roll back a cloud deployment (or restore previous verified deployment state) with tenant ownership check.
+    """
+    res = await db.execute(
+        select(Deployment).where(Deployment.id == deployment_id, Deployment.owner_id == user.id)
+    )
+    target_dep = res.scalar_one_or_none()
+    if not target_dep:
+        raise HTTPException(status_code=404, detail="Deployment record not found or access denied.")
+
+    # Find previous successful deployment for the same project
+    prev_res = await db.execute(
+        select(Deployment)
+        .where(
+            Deployment.project_id == target_dep.project_id,
+            Deployment.owner_id == user.id,
+            Deployment.id != target_dep.id,
+            Deployment.status == "ready",
+        )
+        .order_by(desc(Deployment.created_at))
+        .limit(1)
+    )
+    prev_dep = prev_res.scalar_one_or_none()
+
+    rollback_res = await CloudDeployer.rollback_deployment(
+        provider=target_dep.provider,
+        deployment_id=target_dep.deployment_id,
+        previous_deployment_id=prev_dep.deployment_id if prev_dep else None,
+    )
+
+    if rollback_res.get("success"):
+        target_dep.status = "rolled_back"
+        db.add(AuditLog(
+            user_id=user.id,
+            project_id=target_dep.project_id,
+            action="cloud_deploy_rollback",
+            category="deployment",
+            description=f"Rolled back {target_dep.provider} deployment {target_dep.id}",
+        ))
+        await db.commit()
+
+    return rollback_res

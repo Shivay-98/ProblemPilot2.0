@@ -27,7 +27,7 @@ export default function ApprovalsPage() {
     fetchApprovals();
   }, [filter]);
 
-  const handleDecision = async (approvalId: string, decision: 'approve' | 'reject') => {
+  const handleDecision = async (approvalId: string, decision: 'approved' | 'rejected') => {
     setActionInProgress(approvalId);
     try {
       await api.respondApproval(approvalId, decision, feedback[approvalId] || '');
@@ -101,14 +101,24 @@ export default function ApprovalsPage() {
                   }`}>
                     {app.status}
                   </span>
-                  <span className="text-xs font-bold text-brand-300 uppercase">Stage: {app.stage}</span>
+                  <span className="text-xs font-bold text-brand-300 uppercase">
+                    Action: {(app.action_type || app.stage || 'protected_gate').replace(/_/g, ' ')}
+                  </span>
+                  {app.risk_level && (
+                    <span className="rounded bg-surface-400 px-1.5 py-0.5 text-[10px] font-mono uppercase text-slate-300">
+                      Risk: {app.risk_level}
+                    </span>
+                  )}
                   <span className="text-[11px] text-slate-500 font-mono">
                     {app.created_at ? new Date(app.created_at).toLocaleTimeString() : ''}
                   </span>
                 </div>
 
-                <h3 className="text-sm font-bold text-white">{app.action || 'Agent Action Gate'}</h3>
+                <h3 className="text-sm font-bold text-white">{app.title || app.action || 'Agent Action Gate'}</h3>
                 <p className="mt-1 text-xs text-slate-300">{app.description}</p>
+                {app.risks && (
+                  <p className="mt-1 text-[11px] text-slate-400">Impact: {app.risks}</p>
+                )}
 
                 {app.status === 'pending' && (
                   <input
@@ -124,7 +134,7 @@ export default function ApprovalsPage() {
               {app.status === 'pending' && (
                 <div className="flex items-center gap-2 shrink-0">
                   <button
-                    onClick={() => handleDecision(app.id, 'reject')}
+                    onClick={() => handleDecision(app.id, 'rejected')}
                     disabled={actionInProgress === app.id}
                     className="btn-press flex items-center gap-1.5 rounded-xl border border-accent-rose/40 bg-accent-rose/10 px-4 py-2 text-xs font-bold text-accent-rose hover:bg-accent-rose/20 disabled:opacity-50"
                   >
@@ -133,7 +143,7 @@ export default function ApprovalsPage() {
                   </button>
 
                   <button
-                    onClick={() => handleDecision(app.id, 'approve')}
+                    onClick={() => handleDecision(app.id, 'approved')}
                     disabled={actionInProgress === app.id}
                     className="btn-press flex items-center gap-1.5 rounded-xl bg-accent-emerald px-4 py-2 text-xs font-bold text-white shadow-md hover:bg-emerald-600 disabled:opacity-50"
                   >

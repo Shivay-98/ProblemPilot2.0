@@ -107,6 +107,33 @@ class BlueprintEngine:
             "extracted_features": features,
         }
 
+    @staticmethod
+    def _ensure_complete_blueprint(bp: Dict[str, Any], title: str) -> Dict[str, Any]:
+        """Backfill essential architectural sections so AI and fallback blueprints share a consistent schema."""
+        if not bp.get("database_schema"):
+            bp["database_schema"] = [
+                {"table": "records", "columns": ["id VARCHAR(36) PRIMARY KEY", "title VARCHAR(200)", "status VARCHAR(50)", "created_at TIMESTAMP"], "purpose": f"Primary domain records for {title}"},
+                {"table": "audit_events", "columns": ["id VARCHAR(36) PRIMARY KEY", "record_id VARCHAR(36)", "action VARCHAR(100)", "created_at TIMESTAMP"], "purpose": "Domain state change history"},
+            ]
+        if not bp.get("api_contracts"):
+            bp["api_contracts"] = [
+                {"method": "GET", "path": "/api/v1/health", "purpose": "Liveness & DB readiness check", "response": "{ status: 'healthy' }"},
+                {"method": "GET", "path": "/api/v1/records", "purpose": f"List {title} domain records", "response": "{ items: [] }"},
+                {"method": "POST", "path": "/api/v1/records", "purpose": f"Create a new {title} record", "response": "{ status: 'created' }"},
+            ]
+        if not bp.get("interview_preparation") or len(bp.get("interview_preparation", [])) < 2:
+            bp["interview_preparation"] = [
+                {
+                    "question": f"How would you scale {title} for 10x concurrent write throughput?",
+                    "answer": "Migrate from SQLite to pooled PostgreSQL, add indexed read replicas, and decouple ingestion workers via an async queue.",
+                },
+                {
+                    "question": f"How do you guarantee data consistency and security in {title}?",
+                    "answer": "Enforce parameterized ORM queries, atomic transactions, strict input validation via Pydantic schemas, and owner-scoped authorization checks.",
+                },
+            ]
+        return bp
+
     @classmethod
     def generate_blueprint_fallback(
         cls,
@@ -126,13 +153,17 @@ class BlueprintEngine:
         clean_desc = description.strip() or f"Specialized production system for {clean_title}."
 
         if cat == "portfolio":
-            return cls._build_portfolio_blueprint(clean_title, clean_desc, tech_stack, custom_instructions)
+            bp = cls._build_portfolio_blueprint(clean_title, clean_desc, tech_stack, custom_instructions)
         elif cat == "business_storefront":
-            return cls._build_bakery_storefront_blueprint(clean_title, clean_desc, tech_stack, custom_instructions)
+            bp = cls._build_bakery_storefront_blueprint(clean_title, clean_desc, tech_stack, custom_instructions)
         elif cat == "saas_dashboard":
-            return cls._build_attendance_dashboard_blueprint(clean_title, clean_desc, tech_stack, custom_instructions)
+            bp = cls._build_attendance_dashboard_blueprint(clean_title, clean_desc, tech_stack, custom_instructions)
         else:
-            return cls._build_general_blueprint(clean_title, clean_desc, cat, tech_stack, custom_instructions)
+            bp = cls._build_general_blueprint(clean_title, clean_desc, cat, tech_stack, custom_instructions)
+        bp = cls._ensure_complete_blueprint(bp, clean_title)
+        bp["ai_generated"] = False
+        bp["generation_mode"] = "deterministic_fallback"
+        return bp
 
     @classmethod
     def _build_portfolio_blueprint(cls, title: str, desc: str, stack: Optional[Dict[str, Any]], custom: Optional[str]) -> Dict[str, Any]:
@@ -474,8 +505,25 @@ class BlueprintEngine:
             "problem_statement": title,
             "detailed_context": desc,
             "mvp_features": ["Core Domain Management", "SQLite Persistence", "REST API Operations"],
-            "database_schema": [{"table": "records", "columns": ["id VARCHAR(36) PRIMARY KEY", "title VARCHAR(200)", "status VARCHAR(50)"], "purpose": "Records"}],
-            "api_contracts": [{"method": "GET", "path": "/api/v1/health", "purpose": "Health", "response": "{ status: 'healthy' }"}],
+            "database_schema": [
+                {"table": "records", "columns": ["id VARCHAR(36) PRIMARY KEY", "title VARCHAR(200)", "status VARCHAR(50)", "created_at TIMESTAMP"], "purpose": f"Primary domain records for {title}"},
+                {"table": "audit_events", "columns": ["id VARCHAR(36) PRIMARY KEY", "record_id VARCHAR(36)", "action VARCHAR(100)", "created_at TIMESTAMP"], "purpose": "Domain state change history and auditability"},
+            ],
+            "api_contracts": [
+                {"method": "GET", "path": "/api/v1/health", "purpose": "Liveness & DB readiness check", "response": "{ status: 'healthy' }"},
+                {"method": "GET", "path": "/api/v1/records", "purpose": f"List {title} domain records", "response": "{ items: [] }"},
+                {"method": "POST", "path": "/api/v1/records", "purpose": f"Create a new {title} record", "response": "{ status: 'created' }"},
+            ],
+            "interview_preparation": [
+                {
+                    "question": f"How would you scale {title} for 10x concurrent write throughput?",
+                    "answer": "Migrate from SQLite to pooled PostgreSQL, add indexed read replicas, and decouple ingestion workers via an async queue.",
+                },
+                {
+                    "question": f"How do you guarantee data consistency and security in {title}?",
+                    "answer": "Enforce parameterized ORM queries, atomic transactions, strict input validation via Pydantic schemas, and owner-scoped authorization checks.",
+                },
+            ],
             "tech_stack": default_stack,
         }
 
@@ -586,6 +634,9 @@ Return ONLY the raw JSON object. No markdown backticks or commentary."""
                 if isinstance(data, dict) and "project_name" in data and "project_category" in data and "database_requirements" in data:
                     if tech_stack and isinstance(data.get("tech_stack"), dict):
                         data["tech_stack"].update(tech_stack)
+                    data = cls._ensure_complete_blueprint(data, title)
+                    data["ai_generated"] = True
+                    data["generation_mode"] = "ai"
                     return data
                 logger.warning(f"AI blueprint could not be parsed into valid schema, falling back to deterministic blueprint.")
         except Exception as e:

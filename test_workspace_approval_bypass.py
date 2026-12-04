@@ -169,10 +169,11 @@ async def run_tests():
         )
         assert approved_build.status_code == 200
         ab_data = approved_build.json()
+        ab_files = ab_data.get("files") or []
         assert "files_generated" in ab_data
-        assert "server.py" in ab_data["files_generated"]
+        assert "server.py" in ab_files
         assert (hybrid_ws_dir / "server.py").exists()
-        logger.info(f"✓ Hybrid mode proceeded with valid approval, generated {len(ab_data['files_generated'])} files")
+        logger.info(f"✓ Hybrid mode proceeded with valid approval, generated {len(ab_files)} files")
 
         # Verify approval consumption: attempting another build requires a new approval
         second_build = await client.post(
@@ -217,9 +218,10 @@ async def run_tests():
         auto_build = await client.post(f"/api/orchestrator/projects/{auto_proj_id}/build", headers=auto_headers)
         assert auto_build.status_code == 200
         auto_data = auto_build.json()
+        auto_files = auto_data.get("files") or []
         assert "files_generated" in auto_data
         assert (auto_ws_dir / "server.py").exists()
-        logger.info(f"✓ Autonomous mode generated workspace files per permitted workflow ({len(auto_data['files_generated'])} files)")
+        logger.info(f"✓ Autonomous mode generated workspace files per permitted workflow ({len(auto_files)} files)")
 
         # ─────────────────────────────────────────────────────────────────────
         # 5. Testing an existing workspace does not unexpectedly regenerate it

@@ -94,6 +94,11 @@ export interface Project {
   title: string;
   description: string;
   repository_name?: string;
+  github_repo_url?: string;
+  github_repo_name?: string;
+  deploy_provider?: string;
+  deploy_url?: string;
+  deploy_status?: string;
   research_report_id?: string;
   current_stage: 'discover' | 'architect' | 'build' | 'test' | 'teach' | 'deploy' | 'complete';
   status: string;
@@ -107,13 +112,22 @@ export interface Project {
 
 export interface Approval {
   id: string;
-  project_id: string;
-  stage: string;
-  action: string;
+  project_id?: string | null;
+  stage?: string;
+  action?: string;
+  action_type?: string;
+  title?: string;
   description: string;
-  status: 'pending' | 'approved' | 'rejected';
+  risk_level?: string;
+  risks?: string;
+  costs?: string;
+  consumed?: boolean;
+  expires_at?: string;
+  status: 'pending' | 'approved' | 'rejected' | 'expired' | 'modified';
+  decision?: string;
   reason?: string;
   metadata?: Record<string, any>;
+  proposed_action?: Record<string, any>;
   created_at?: string;
   decided_at?: string;
 }
@@ -211,8 +225,12 @@ export interface DeploymentRecord {
   id: string;
   project_id: string;
   provider: string;
+  deployment_id?: string;
+  deploy_url?: string;
   deployment_url?: string;
   status: string;
+  error_details?: string;
+  manifests_generated?: string[];
   health_check_result?: {
     verified: boolean;
     status_code?: number;

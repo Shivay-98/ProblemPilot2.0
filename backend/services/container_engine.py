@@ -85,6 +85,8 @@ class ContainerSandboxEngine:
             "--security-opt", "no-new-privileges:true",# Disallow privilege escalation
             "--cap-drop", "ALL",                       # Drop all root Linux capabilities
             "--cap-add", "NET_BIND_SERVICE",           # Only allow binding to service port
+            "--read-only",                             # Read-only container root filesystem
+            "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
             "--user", "1000:1000",                     # Non-root user
             "--network", "bridge",                     # Bridge network isolated from host stack
             # Mount workspace directory as volume

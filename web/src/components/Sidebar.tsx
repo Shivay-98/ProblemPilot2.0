@@ -27,6 +27,8 @@ import {
   Zap,
   Sliders,
   CheckCircle2,
+  Layers,
+  Activity,
 } from 'lucide-react';
 
 export const Sidebar: React.FC = () => {
@@ -61,6 +63,11 @@ export const Sidebar: React.FC = () => {
           label: 'Prompt Studio',
           icon: Sparkles,
           badge: 'Live',
+        },
+        {
+          href: '/new-project',
+          label: 'Create Website',
+          icon: Layers,
         },
         {
           href: '/opportunities',
@@ -112,6 +119,11 @@ export const Sidebar: React.FC = () => {
           href: '/research',
           label: 'Research & Evidence',
           icon: Compass,
+        },
+        {
+          href: '/benchmarks',
+          label: 'Quality Benchmarks',
+          icon: Activity,
         },
       ],
     },

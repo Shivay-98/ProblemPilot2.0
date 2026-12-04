@@ -38,7 +38,10 @@ credentials.json
 
 # SQLite Database & Sandboxes
 data/*.db
+data/*.db*
+data/*.sqlite*
 data/sandboxes/
+data/deployments/
 
 # IDE & OS
 .vscode/

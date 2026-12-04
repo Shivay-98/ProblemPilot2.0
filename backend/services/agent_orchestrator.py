@@ -295,8 +295,8 @@ class AgentOrchestrator:
         if not project:
             raise ValueError("Project not found")
 
-        # In Guided mode: show mentor instructions unless explicit build approval is verified or user forces build.
-        if user.operating_mode == "guided" and not force_build:
+        # In Guided mode: show mentor instructions unless explicit build approval is verified.
+        if user.operating_mode == "guided":
             action_params = {"project_id": project.id, "project_name": project.name}
             approved = await self.approval_engine.verify_approved(
                 db=db,
@@ -327,8 +327,8 @@ class AgentOrchestrator:
                 action_params=action_params,
             )
 
-        # Check approval in Hybrid mode unless force_build is explicitly passed
-        elif user.operating_mode == "hybrid" and not force_build:
+        # Enforce approval in Hybrid mode (force_build cannot bypass human approval)
+        elif user.operating_mode == "hybrid":
             action_params = {"project_id": project.id, "project_name": project.name}
             approved = await self.approval_engine.verify_approved(
                 db=db,
@@ -382,7 +382,7 @@ class AgentOrchestrator:
             await self.approval_engine.consume_approval(
                 db=db,
                 user_id=user.id,
-                action_type="consume_action",
+                action_type=consume_action,
                 project_id=project.id,
                 action_params=consume_params,
             )

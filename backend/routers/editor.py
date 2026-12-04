@@ -27,6 +27,7 @@ router = APIRouter(prefix="/api/editor", tags=["editor"])
 class PlanChangeRequest(BaseModel):
     instruction: str = Field(..., min_length=2, max_length=2000)
     conversation_history: Optional[List[Dict[str, str]]] = None
+    use_ai: bool = True
 
 
 class ApplyChangeRequest(BaseModel):
@@ -89,6 +90,7 @@ async def plan_project_change(
         blueprint=project.blueprint or {},
         workspace_dir=workspace_dir,
         history=payload.conversation_history,
+        use_ai=payload.use_ai,
     )
 
     _pending_plans[plan["plan_id"]] = plan

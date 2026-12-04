@@ -21,7 +21,7 @@ router = APIRouter(prefix="/api/approvals", tags=["approvals"])
 # ── Schemas ──────────────────────────────────────────────────────────────────
 
 class ApprovalDecision(BaseModel):
-    decision: str = Field(..., pattern="^(approved|rejected|modified)$")
+    decision: str = Field(..., pattern="^(approved|rejected|modified|approve|reject)$")
     reason: Optional[str] = ""
     feedback: Optional[str] = ""  # Frontend alias support
     modifications: Optional[dict] = {}
@@ -72,6 +72,25 @@ async def list_pending_approvals(
     }
 
 
+@router.get("/audit")
+async def list_audit_trail(
+    category: Optional[str] = None,
+    limit: int = 50,
+    user: User = Depends(get_user_from_token),
+    db: AsyncSession = Depends(get_db),
+):
+    """Retrieve system and security audit logs strictly isolated per tenant (admin sees platform logs)."""
+    query = select(AuditLog)
+    if not getattr(user, "is_admin", False) and getattr(user, "role", "user") != "admin":
+        query = query.where(AuditLog.user_id == user.id)
+    if category:
+        query = query.where(AuditLog.category == category)
+    query = query.order_by(AuditLog.created_at.desc()).limit(limit)
+    res = await db.execute(query)
+    logs = res.scalars().all()
+    return {"audit_logs": [log.to_dict() for log in logs]}
+
+
 @router.get("/{approval_id}")
 async def get_approval(
     approval_id: str,
@@ -116,7 +135,12 @@ async def decide_approval(
     if approval.decision != "pending":
         raise HTTPException(status_code=409, detail=f"Approval already decided: {approval.decision}")
 
-    approval.decision = body.decision
+    normalized_decision = {
+        "approve": "approved",
+        "reject": "rejected",
+    }.get(body.decision, body.decision)
+
+    approval.decision = normalized_decision
     approval.decision_reason = body.reason or body.feedback or ""
     approval.modifications = body.modifications or {}
     approval.decided_at = datetime.now(timezone.utc)
@@ -125,9 +149,9 @@ async def decide_approval(
     log = AuditLog(
         user_id=user.id,
         project_id=approval.project_id,
-        action=f"approval_{body.decision}",
+        action=f"approval_{normalized_decision}",
         category="approval",
-        description=f"{body.decision}: {approval.title}",
+        description=f"{normalized_decision}: {approval.title}",
         details={"approval_id": approval_id, "action_type": approval.action_type},
     )
     db.add(log)
@@ -136,7 +160,7 @@ async def decide_approval(
 
     return {
         "approval": approval.to_dict(),
-        "message": f"Approval {body.decision}",
+        "message": f"Approval {normalized_decision}",
     }
 
 
@@ -160,25 +184,4 @@ async def get_workflow_state(
     if not wf:
         raise HTTPException(status_code=404, detail="Workflow not found")
     return {"workflow": wf.to_dict()}
-
-
-# ── Audit Trail ──────────────────────────────────────────────────────────────
-
-@router.get("/audit")
-async def list_audit_trail(
-    category: Optional[str] = None,
-    limit: int = 50,
-    user: User = Depends(get_user_from_token),
-    db: AsyncSession = Depends(get_db),
-):
-    """Retrieve system and security audit logs strictly isolated per tenant (admin sees platform logs)."""
-    query = select(AuditLog)
-    if not getattr(user, "is_admin", False) and getattr(user, "role", "user") != "admin":
-        query = query.where(AuditLog.user_id == user.id)
-    if category:
-        query = query.where(AuditLog.category == category)
-    query = query.order_by(AuditLog.created_at.desc()).limit(limit)
-    res = await db.execute(query)
-    logs = res.scalars().all()
-    return {"audit_logs": [log.to_dict() for log in logs]}
 

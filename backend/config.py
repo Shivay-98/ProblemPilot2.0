@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     SECRET_KEY: str = _FALLBACK_SECRET
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 24 hours
     ALGORITHM: str = "HS256"
+    FRONTEND_URL: str = "http://localhost:3000"
+    COOKIE_SECURE: bool = False
     CORS_ORIGINS: List[str] = [
         "http://localhost:8000",
         "http://127.0.0.1:8000",
@@ -91,6 +93,24 @@ class Settings(BaseSettings):
         """Create necessary directories on startup."""
         self.DATA_DIR.mkdir(parents=True, exist_ok=True)
         self.SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
+
+    def validate_production_security(self) -> None:
+        """Fail closed in production if persistent, separated cryptographic keys are missing."""
+        if self.APP_ENV.lower() != "production":
+            return
+        errors = []
+        if not self.SECRET_KEY or self.SECRET_KEY == _FALLBACK_SECRET or len(self.SECRET_KEY) < 32:
+            errors.append("Persistent SECRET_KEY (>=32 chars) must be configured in production.")
+        if not self.GITHUB_TOKEN_ENCRYPTION_KEY or len(self.GITHUB_TOKEN_ENCRYPTION_KEY) < 16:
+            errors.append("Separate persistent GITHUB_TOKEN_ENCRYPTION_KEY must be configured in production.")
+        if not self.GITHUB_OAUTH_STATE_SECRET or len(self.GITHUB_OAUTH_STATE_SECRET) < 16:
+            errors.append("Separate persistent GITHUB_OAUTH_STATE_SECRET must be configured in production.")
+        if len({self.SECRET_KEY, self.GITHUB_TOKEN_ENCRYPTION_KEY or "", self.GITHUB_OAUTH_STATE_SECRET or ""}) < 3:
+            errors.append("JWT SECRET_KEY, GITHUB_TOKEN_ENCRYPTION_KEY, and GITHUB_OAUTH_STATE_SECRET must be distinct in production.")
+        if self.ALLOW_INSECURE_LOCAL_FALLBACK:
+            errors.append("ALLOW_INSECURE_LOCAL_FALLBACK must be False in production.")
+        if errors:
+            raise RuntimeError("Production security configuration invalid: " + " ".join(errors))
 
     @property
     def effective_google_api_key(self) -> Optional[str]:

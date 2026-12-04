@@ -73,6 +73,55 @@ def extract_verbatim_passage(text: str, keywords: List[str], min_len: int = 50, 
     return text_clean[:max_len].strip()
 
 
+def compute_source_freshness(publication_date: Optional[str]) -> Dict[str, Any]:
+    """Evaluate source recency from publication_date ISO string."""
+    if not publication_date:
+        return {"status": "unknown", "age_days": None}
+    try:
+        raw = str(publication_date).strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age_days = max(0, (datetime.now(timezone.utc) - dt).days)
+        if age_days <= 90:
+            status = "fresh"
+        elif age_days <= 365:
+            status = "recent"
+        elif age_days <= 730:
+            status = "aging"
+        else:
+            status = "stale"
+        return {"status": status, "age_days": age_days}
+    except Exception:
+        return {"status": "unknown", "age_days": None}
+
+
+def detect_contradictions(sources: List[Dict[str, Any]], ai_contradictions: Optional[List[Any]] = None) -> List[str]:
+    """Combine LLM-identified contradictions with deterministic cross-source signal checks."""
+    found: List[str] = [str(c) for c in (ai_contradictions or []) if c]
+    if len(sources) < 2:
+        return found
+
+    pos_sources = []
+    neg_sources = []
+    for s in sources:
+        txt = f"{s.get('title', '')} {s.get('snippet', '')} {s.get('supporting_passage', '')}".lower()
+        title = s.get("title") or s.get("url") or "Source"
+        if any(w in txt for w in ("solved", "easy", "mature", "free", "open source", "widely adopted")):
+            pos_sources.append(title[:60])
+        if any(w in txt for w in ("broken", "expensive", "fails", "complex", "frustrating", "missing", "gap")):
+            neg_sources.append(title[:60])
+
+    if pos_sources and neg_sources and not found:
+        found.append(
+            f"Mixed market sentiment detected: '{pos_sources[0]}' highlights existing or free alternatives, "
+            f"while '{neg_sources[0]}' reports unresolved workflow friction or cost gaps."
+        )
+    return found
+
+
 class LiveResearchEngine:
     """
     Production-grade live research and opportunity validation engine.
@@ -648,9 +697,12 @@ Return ONLY a valid JSON object with these EXACT keys:
                 "content_extracted": matching_source.get("content_extracted", False),
             }
 
-        # Format sources with full Phase 1.7 metadata
+        # Format sources with full Phase 1.7 + freshness metadata
         formatted_sources = []
+        freshness_counts = {"fresh": 0, "recent": 0, "aging": 0, "stale": 0, "unknown": 0}
         for s in sources:
+            freshness = compute_source_freshness(s.get("publication_date"))
+            freshness_counts[freshness["status"]] = freshness_counts.get(freshness["status"], 0) + 1
             formatted_sources.append({
                 "url": s.get("url", ""),
                 "title": s.get("title", "Reference"),
@@ -659,6 +711,7 @@ Return ONLY a valid JSON object with these EXACT keys:
                 "raw_snippet": s.get("raw_snippet", s.get("snippet", "")),
                 "publication_date": s.get("publication_date"),
                 "retrieval_date": s.get("retrieval_date"),
+                "freshness": freshness,
                 "claim_type": s.get("claim_type", "source_backed"),
                 "reliability": s.get("reliability", "medium"),
                 "provider": s.get("provider", "unknown"),
@@ -668,6 +721,8 @@ Return ONLY a valid JSON object with these EXACT keys:
                 "extraction_error": s.get("extraction_error"),
                 "supporting_passage": s.get("supporting_passage", ""),
             })
+
+        contradictions = detect_contradictions(formatted_sources, ai_report_json.get("contradictions", []))
 
         # Assemble full 13-section report with Phase 1.7 canonical contracts
         report = {
@@ -685,12 +740,13 @@ Return ONLY a valid JSON object with these EXACT keys:
             "actionable_recommendations": ai_report_json.get("actionable_recommendations", []),
             "final_conclusion": ai_report_json.get("final_conclusion", ""),
             "sources": formatted_sources,
+            "freshness_summary": freshness_counts,
             "evidence_sufficiency": evidence_sufficiency,
             "used_live_search": used_live_search,
             "search_provider": search_provider,
             "search_mode": search_mode,
             "supporting_passages": supporting_passages,
-            "contradictions": ai_report_json.get("contradictions", []),
+            "contradictions": contradictions,
             "generated_at": datetime.now(timezone.utc).isoformat(),
         }
         return report

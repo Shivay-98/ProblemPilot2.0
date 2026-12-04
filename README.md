@@ -1,3 +1,13 @@
+---
+title: ProblemPilot AI
+emoji: 🚀
+colorFrom: blue
+colorTo: purple
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # ProblemPilot AI (Problem2Project AI)
 
 > Autonomous, live-research real-world problem discovery and project-building intelligence platform.

@@ -25,16 +25,29 @@ logger = logging.getLogger(__name__)
 security_scheme = HTTPBearer(auto_error=False)
 
 
+def _derive_domain_key(purpose: str, explicit_key: Optional[str]) -> bytes:
+    """
+    Derive an isolated 32-byte key separated by domain context.
+    Never reuses the raw JWT SECRET_KEY directly for encryption or OAuth HMAC.
+    """
+    if explicit_key and explicit_key.strip():
+        material = f"{purpose}:{explicit_key.strip()}"
+    else:
+        if settings.APP_ENV.lower() == "production":
+            raise RuntimeError(f"Security Error: Missing dedicated key for '{purpose}' in production mode.")
+        material = f"dev-domain-sep:{purpose}:{settings.SECRET_KEY}"
+    return hashlib.sha256(material.encode("utf-8")).digest()
+
+
 def get_encryption_fernet() -> Fernet:
-    """Derive deterministic 32-byte Fernet key from GITHUB_TOKEN_ENCRYPTION_KEY or SECRET_KEY."""
-    raw_key = settings.GITHUB_TOKEN_ENCRYPTION_KEY or settings.SECRET_KEY
-    derived_32 = hashlib.sha256(raw_key.encode("utf-8")).digest()
+    """Derive 32-byte Fernet key strictly from GITHUB_TOKEN_ENCRYPTION_KEY (domain-separated)."""
+    derived_32 = _derive_domain_key("credential_encryption_v1", settings.GITHUB_TOKEN_ENCRYPTION_KEY)
     b64_key = base64.urlsafe_b64encode(derived_32)
     return Fernet(b64_key)
 
 
 def encrypt_credential(plain_text: str) -> str:
-    """Encrypt a sensitive token or credential for secure storage at rest."""
+    """Encrypt a sensitive token or credential for secure storage at rest. Fails closed on error."""
     if not plain_text:
         return ""
     try:
@@ -42,33 +55,33 @@ def encrypt_credential(plain_text: str) -> str:
         encrypted = f.encrypt(plain_text.encode("utf-8")).decode("utf-8")
         return f"enc:v1:{encrypted}"
     except Exception as e:
-        logger.error(f"Error encrypting credential: {e}")
-        return plain_text
+        logger.error(f"Credential encryption failed (fail-closed): {type(e).__name__}")
+        raise RuntimeError("Failed to encrypt credential securely") from e
 
 
 def decrypt_credential(cipher_text: str) -> str:
-    """Decrypt a stored credential. Supports transparent migration for existing plaintext tokens."""
+    """Decrypt a stored credential strictly requiring enc:v1 prefix (fail-closed)."""
     if not cipher_text:
         return ""
     if not cipher_text.startswith("enc:v1:"):
-        # Legacy/plaintext token; return directly (will be encrypted on next save)
-        return cipher_text
+        logger.error("Rejected unencrypted or malformed stored credential lacking enc:v1 prefix.")
+        return ""
     raw_cipher = cipher_text[len("enc:v1:"):]
     try:
         f = get_encryption_fernet()
         return f.decrypt(raw_cipher.encode("utf-8")).decode("utf-8")
     except Exception as e:
-        logger.error(f"Failed to decrypt credential: {e}")
+        logger.error(f"Failed to decrypt credential: {type(e).__name__}")
         return ""
 
 
 def generate_oauth_state(user_id: str) -> str:
-    """Generate tamper-proof CSRF state token bound to user_id with HMAC signature."""
-    state_secret = settings.GITHUB_OAUTH_STATE_SECRET or settings.SECRET_KEY
+    """Generate tamper-proof CSRF state token bound to user_id with dedicated HMAC key."""
+    state_secret = _derive_domain_key("github_oauth_state_v1", settings.GITHUB_OAUTH_STATE_SECRET)
     nonce = secrets.token_hex(16)
     timestamp = str(int(datetime.now(timezone.utc).timestamp()))
     payload = f"{user_id}:{timestamp}:{nonce}"
-    sig = hmac.new(state_secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    sig = hmac.new(state_secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
     return f"{payload}:{sig}"
 
 
@@ -79,15 +92,15 @@ def verify_oauth_state(state_token: str, max_age_seconds: int = 600) -> Optional
         if len(parts) != 4:
             return None
         user_id, timestamp_str, nonce, sig = parts
-        state_secret = settings.GITHUB_OAUTH_STATE_SECRET or settings.SECRET_KEY
+        state_secret = _derive_domain_key("github_oauth_state_v1", settings.GITHUB_OAUTH_STATE_SECRET)
         payload = f"{user_id}:{timestamp_str}:{nonce}"
-        expected_sig = hmac.new(state_secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+        expected_sig = hmac.new(state_secret, payload.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
         if not hmac.compare_digest(sig, expected_sig):
             return None
-        # Check expiry
+        # Check expiry (reject future timestamps > 60s skew or expired > max_age_seconds)
         ts = int(timestamp_str)
         now = int(datetime.now(timezone.utc).timestamp())
-        if now - ts > max_age_seconds:
+        if ts > now + 60 or (now - ts) > max_age_seconds:
             return None
         return user_id
     except Exception:

@@ -212,9 +212,8 @@ const Auth = {
         }
     },
 
-    logout() {
-        API.setToken(null);
-        API.setUser(null);
+    async logout() {
+        await API.logout();
         this.currentUser = null;
         const userInfo = document.getElementById('user-info');
         if (userInfo) userInfo.classList.add('hidden');

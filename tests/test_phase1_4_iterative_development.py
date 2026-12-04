@@ -9,15 +9,28 @@ import os
 import sys
 import asyncio
 from pathlib import Path
+import pytest
 import httpx
 from httpx import AsyncClient, ASGITransport
 
 from backend.main import app
+from backend.config import settings
 from backend.database import AsyncSessionLocal
 from backend.models.user import User
 from backend.routers.auth import create_access_token
 from backend.services.execution_engine import execution_engine
 from backend.services.workspace_builder import WorkspaceBuilder
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _enable_local_preview_fallback():
+    """Allow local sandbox preview execution during Phase 1.4 tests when Docker is absent."""
+    orig = settings.ALLOW_INSECURE_LOCAL_FALLBACK
+    settings.ALLOW_INSECURE_LOCAL_FALLBACK = True
+    try:
+        yield
+    finally:
+        settings.ALLOW_INSECURE_LOCAL_FALLBACK = orig
 
 
 async def _ensure_test_users():
@@ -60,7 +73,7 @@ def test_1_change_existing_website_theme():
             # 1. Plan change
             res_plan = await ac.post(
                 f"/api/editor/projects/{project_id}/plan",
-                json={"instruction": "Change the website theme to dark blue with navy accent colors"},
+                json={"instruction": "Change the website theme to dark blue with navy accent colors", "use_ai": False},
                 headers=headers,
             )
             assert res_plan.status_code == 200
@@ -103,7 +116,7 @@ def test_2_add_new_page_without_breaking_existing():
             # 1. Plan new page
             res_plan = await ac.post(
                 f"/api/editor/projects/{project_id}/plan",
-                json={"instruction": "Add a pricing page with three subscription tiers and FAQ section"},
+                json={"instruction": "Add a pricing page with three subscription tiers and FAQ section", "use_ai": False},
                 headers=headers,
             )
             assert res_plan.status_code == 200
@@ -142,7 +155,7 @@ def test_3_add_working_form_with_persistence():
             # 1. Plan contact form
             res_plan = await ac.post(
                 f"/api/editor/projects/{project_id}/plan",
-                json={"instruction": "Add a contact form with database persistence to store inquiries"},
+                json={"instruction": "Add a contact form with database persistence to store inquiries", "use_ai": False},
                 headers=headers,
             )
             assert res_plan.status_code == 200
@@ -207,7 +220,7 @@ def test_4_add_feature_to_bakery():
             # 1. Plan catering addition
             res_plan = await ac.post(
                 f"/api/editor/projects/{project_id}/plan",
-                json={"instruction": "Add custom catering request feature for corporate events"},
+                json={"instruction": "Add custom catering request feature for corporate events", "use_ai": False},
                 headers=headers,
             )
             assert res_plan.status_code == 200
@@ -267,7 +280,7 @@ def test_5_modify_student_attendance_dashboard():
             # 1. Plan honor roll analytics
             res_plan = await ac.post(
                 f"/api/editor/projects/{project_id}/plan",
-                json={"instruction": "Add student academic GPA and honor roll attendance analytics"},
+                json={"instruction": "Add student academic GPA and honor roll attendance analytics", "use_ai": False},
                 headers=headers,
             )
             assert res_plan.status_code == 200
@@ -321,7 +334,7 @@ def test_6_reject_unapproved_change():
             # 1. Plan change
             res_plan = await ac.post(
                 f"/api/editor/projects/{project_id}/plan",
-                json={"instruction": "Change website theme to dark blue with navy accents"},
+                json={"instruction": "Change website theme to dark blue with navy accents", "use_ai": False},
                 headers=headers,
             )
             plan_id = res_plan.json()["plan_id"]
@@ -360,7 +373,7 @@ def test_7_rollback_modification():
             # 1. Plan and apply theme change
             res_plan = await ac.post(
                 f"/api/editor/projects/{project_id}/plan",
-                json={"instruction": "Change theme to dark blue with navy accent colors"},
+                json={"instruction": "Change theme to dark blue with navy accent colors", "use_ai": False},
                 headers=headers,
             )
             res_apply = await ac.post(
@@ -453,7 +466,7 @@ def test_9_preserve_unrelated_files_and_functionality():
             # Apply theme modification
             res_plan = await ac.post(
                 f"/api/editor/projects/{project_id}/plan",
-                json={"instruction": "Change website theme to dark blue with navy accent colors"},
+                json={"instruction": "Change website theme to dark blue with navy accent colors", "use_ai": False},
                 headers=headers,
             )
             await ac.post(
@@ -526,7 +539,7 @@ def test_11_refresh_running_preview_after_changes():
                 # Plan and apply change
                 res_plan = await ac.post(
                     f"/api/editor/projects/{project_id}/plan",
-                    json={"instruction": "Change website theme to dark blue with navy accent colors"},
+                    json={"instruction": "Change website theme to dark blue with navy accent colors", "use_ai": False},
                     headers=headers,
                 )
                 res_apply = await ac.post(

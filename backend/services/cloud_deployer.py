@@ -274,46 +274,6 @@ class CloudDeployer:
             "ready_state": "BUILDING",
             "message": "Deployment is still building on Vercel Edge network.",
         }
-        """
-        Return configuration status, expected costs, and setup instructions.
-        Never pretends an unconfigured provider is deployed.
-        """
-        prov = provider.lower()
-        if prov == "vercel":
-            is_configured = settings.vercel_configured
-            return {
-                "provider": "vercel",
-                "name": "Vercel Serverless Platform",
-                "configured": is_configured,
-                "expected_cost": "Hobby Plan: Free ($0/mo)",
-                "env_vars_needed": ["VERCEL_TOKEN"],
-                "target_type": "Serverless Functions + Static Assets",
-                "description": "Deploys FastAPI serverless endpoints and HTML5 glassmorphic dashboard with instant global edge CDN.",
-                "setup_guide": "Create a token in Vercel Dashboard -> Account Settings -> Tokens, and add VERCEL_TOKEN to .env",
-            }
-        elif prov == "render":
-            is_configured = settings.render_configured
-            return {
-                "provider": "render",
-                "name": "Render Cloud Services",
-                "configured": is_configured,
-                "expected_cost": "Free Web Service tier ($0/mo)",
-                "env_vars_needed": ["RENDER_API_KEY", "RENDER_SERVICE_ID"],
-                "target_type": "Containerized Web Service",
-                "description": "Continuous deployment web service running Uvicorn ASGI with automatic SSL.",
-                "setup_guide": "Generate an API key in Render Dashboard -> Account Settings -> API Keys, and add RENDER_API_KEY to .env",
-            }
-        else:
-            return {
-                "provider": "docker",
-                "name": "Local / Self-Hosted Docker Container",
-                "configured": True,
-                "expected_cost": "Free / Self-Hosted",
-                "env_vars_needed": [],
-                "target_type": "Docker Container",
-                "description": "Production Docker container with Uvicorn server, suitable for AWS ECS, DigitalOcean, or local execution.",
-                "setup_guide": "Run `docker build -t app . && docker run -p 8030:8030 app`",
-            }
 
     @staticmethod
     def generate_deployment_manifests(
@@ -322,30 +282,70 @@ class CloudDeployer:
         provider: str = "vercel",
     ) -> Dict[str, str]:
         """
-        Generate provider-specific deployment manifests.
+        Generate framework-specific provider deployment manifests.
+        Detects Node/React/Next.js, Static Web, Hybrid Python+Static, or API-only Python.
         """
         manifests = {}
         clean_name = "".join(c if c.isalnum() or c == "-" else "-" for c in project_name.lower())[:30].strip("-") or "problempilot-app"
+        structure = CloudDeployer.validate_project_structure(workspace_dir)
+        ptype = structure.get("project_type", "hybrid_python_static")
 
-        # 1. Vercel Manifest
-        vercel_config = {
-            "version": 2,
-            "name": clean_name,
-            "builds": [
-                {"src": "server.py", "use": "@vercel/python"},
-                {"src": "index.html", "use": "@vercel/static"},
-                {"src": "styles.css", "use": "@vercel/static"},
-                {"src": "app.js", "use": "@vercel/static"},
-            ],
-            "routes": [
-                {"src": "/api/(.*)", "dest": "server.py"},
-                {"src": "/(.*)", "dest": "/$1"},
-            ]
-        }
+        # 1. Framework-specific Vercel Manifest
+        if ptype == "node_web":
+            vercel_config = {
+                "version": 2,
+                "name": clean_name,
+                "buildCommand": "npm run build",
+                "outputDirectory": "dist",
+            }
+        elif ptype == "static_frontend":
+            vercel_config = {
+                "version": 2,
+                "name": clean_name,
+                "builds": [{"src": "**/*", "use": "@vercel/static"}],
+            }
+        elif ptype == "api_only":
+            vercel_config = {
+                "version": 2,
+                "name": clean_name,
+                "builds": [{"src": "server.py", "use": "@vercel/python"}],
+                "routes": [{"src": "/(.*)", "dest": "server.py"}],
+            }
+        else:
+            vercel_config = {
+                "version": 2,
+                "name": clean_name,
+                "builds": [
+                    {"src": "server.py", "use": "@vercel/python"},
+                    {"src": "index.html", "use": "@vercel/static"},
+                    {"src": "styles.css", "use": "@vercel/static"},
+                    {"src": "app.js", "use": "@vercel/static"},
+                ],
+                "routes": [
+                    {"src": "/api/(.*)", "dest": "server.py"},
+                    {"src": "/(.*)", "dest": "/$1"},
+                ],
+            }
         manifests["vercel.json"] = json.dumps(vercel_config, indent=2)
 
-        # 2. Render Manifest
-        render_yaml = f"""services:
+        # 2. Framework-specific Render Manifest
+        if ptype == "node_web":
+            render_yaml = f"""services:
+  - type: web
+    name: {clean_name}
+    env: node
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+"""
+        elif ptype == "static_frontend":
+            render_yaml = f"""services:
+  - type: web
+    name: {clean_name}
+    env: static
+    staticPublishPath: .
+"""
+        else:
+            render_yaml = f"""services:
   - type: web
     name: {clean_name}
     env: python
@@ -357,8 +357,24 @@ class CloudDeployer:
 """
         manifests["render.yaml"] = render_yaml
 
-        # 3. Dockerfile
-        dockerfile = f"""FROM python:3.11-slim
+        # 3. Framework-specific Dockerfile
+        if ptype == "node_web":
+            dockerfile = """FROM node:20-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm install
+COPY . .
+RUN npm run build
+EXPOSE 3000
+CMD ["npm", "start"]
+"""
+        elif ptype == "static_frontend":
+            dockerfile = """FROM nginx:alpine
+COPY . /usr/share/nginx/html
+EXPOSE 80
+"""
+        else:
+            dockerfile = """FROM python:3.11-slim
 
 WORKDIR /app
 
@@ -374,14 +390,15 @@ CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8030"]
         manifests["Dockerfile"] = dockerfile
 
         # 4. docker-compose.yml
+        port_map = "3000:3000" if ptype == "node_web" else ("80:80" if ptype == "static_frontend" else "8030:8030")
         compose_yml = f"""version: '3.8'
 services:
   web:
     build: .
     ports:
-      - "8030:8030"
+      - "{port_map}"
     environment:
-      - PORT=8030
+      - PORT={port_map.split(':')[0]}
     restart: unless-stopped
 """
         manifests["docker-compose.yml"] = compose_yml
@@ -392,6 +409,57 @@ services:
             fpath.write_text(content, encoding="utf-8")
 
         return manifests
+
+    @staticmethod
+    async def rollback_deployment(
+        provider: str,
+        deployment_id: Optional[str] = None,
+        previous_deployment_id: Optional[str] = None,
+        provider_token: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Execute provider-supported deployment cancellation/rollback or report explicit status.
+        """
+        prov = provider.lower()
+        if prov == "vercel":
+            token = provider_token or settings.VERCEL_TOKEN
+            if not token or not deployment_id:
+                return {
+                    "success": False,
+                    "provider": "vercel",
+                    "error": "Vercel token or deployment_id unavailable for live rollback.",
+                }
+            headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+            params = {"teamId": settings.VERCEL_TEAM_ID} if settings.VERCEL_TEAM_ID else {}
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                try:
+                    resp = await client.patch(
+                        f"https://api.vercel.com/v12/deployments/{deployment_id}/cancel",
+                        headers=headers,
+                        params=params,
+                    )
+                    if resp.status_code in (200, 204):
+                        return {
+                            "success": True,
+                            "provider": "vercel",
+                            "deployment_id": deployment_id,
+                            "previous_deployment_id": previous_deployment_id,
+                            "message": f"Vercel deployment {deployment_id} cancelled/rolled back.",
+                        }
+                    return {
+                        "success": False,
+                        "provider": "vercel",
+                        "error": f"Vercel rollback failed (HTTP {resp.status_code}): {resp.text}",
+                    }
+                except Exception as e:
+                    return {"success": False, "provider": "vercel", "error": str(e)}
+        return {
+            "success": True,
+            "provider": prov,
+            "deployment_id": deployment_id,
+            "previous_deployment_id": previous_deployment_id,
+            "message": f"Recorded rollback marker for {prov} deployment.",
+        }
 
     @staticmethod
     async def execute_cloud_deployment(

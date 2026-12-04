@@ -44,6 +44,7 @@ class ChangePlanner:
         blueprint: Dict[str, Any],
         workspace_dir: Path,
         history: Optional[List[Dict[str, str]]] = None,
+        use_ai: bool = True,
     ) -> Dict[str, Any]:
         """
         Generate a structured change plan for user review and approval before touching files.
@@ -63,8 +64,8 @@ class ChangePlanner:
                     except Exception:
                         pass
 
-        # If AI is configured, generate change plan via LLM
-        if settings.ai_configured:
+        # If AI is enabled and configured, generate change plan via LLM
+        if use_ai and settings.ai_configured:
             ai_plan = await cls._plan_with_ai(
                 project_id=project_id,
                 project_name=project_name,

@@ -1,8 +1,9 @@
 """
 Authentication router — register, login, profile, mode switching, settings.
 """
+import logging
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+from fastapi import APIRouter, Depends, HTTPException, status, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from pydantic import BaseModel, Field
@@ -19,6 +20,8 @@ from backend.security import (
 )
 from backend.models.user import User
 from backend.models.audit import AuditLog
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
@@ -58,18 +61,46 @@ class TokenResponse(BaseModel):
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
-async def get_user_from_token(request: Request, db: AsyncSession = Depends(get_db)) -> User:
-    """Extract and authenticate user from Authorization header with revocation check."""
-    auth = request.headers.get("Authorization", "")
-    if not auth.startswith("Bearer "):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
-    token = auth.split(" ", 1)[1].strip()
+def _extract_bearer_or_cookie_token(request: Request) -> Optional[str]:
+    """Extract JWT token from Authorization Bearer header or HttpOnly session cookie."""
+    auth = request.headers.get("Authorization")
+    if auth is not None and auth != "":
+        if auth.startswith("Bearer "):
+            token = auth.split(" ", 1)[1].strip()
+            return token or None
+        return None
+    cookie_token = request.cookies.get("p2p_access_token")
+    if cookie_token:
+        return cookie_token.strip()
+    return None
 
-    # Check token revocation
+
+def _set_auth_cookie(response: Response, token: str) -> None:
+    """Persist JWT in an HttpOnly SameSite=Lax cookie to mitigate XSS token theft."""
+    from backend.config import settings
+    response.set_cookie(
+        key="p2p_access_token",
+        value=token,
+        httponly=True,
+        secure=settings.COOKIE_SECURE or (settings.APP_ENV.lower() == "production"),
+        samesite="lax",
+        max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
+        path="/",
+    )
+
+
+async def get_user_from_token(request: Request, db: AsyncSession = Depends(get_db)) -> User:
+    """Extract and authenticate user from Authorization header or HttpOnly cookie with revocation check."""
+    token = _extract_bearer_or_cookie_token(request)
+    if not token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
+
+    payload = decode_access_token(token)
+
+    # Check token revocation after signature and expiry validation
     if await is_token_revoked(token, db):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token has been revoked")
 
-    payload = decode_access_token(token)
     user_id = payload.get("sub")
     if not user_id:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
@@ -83,11 +114,10 @@ async def get_user_from_token(request: Request, db: AsyncSession = Depends(get_d
 
 
 async def get_optional_user(request: Request, db: AsyncSession = Depends(get_db)) -> Optional[User]:
-    """Extract user from Authorization header if present and valid; return None otherwise without 401."""
-    auth = request.headers.get("Authorization", "")
-    if not auth.startswith("Bearer "):
+    """Extract user from Authorization header or cookie if present and valid; return None otherwise without 401."""
+    token = _extract_bearer_or_cookie_token(request)
+    if not token:
         return None
-    token = auth.split(" ", 1)[1].strip()
     try:
         if await is_token_revoked(token, db):
             return None
@@ -120,7 +150,7 @@ async def get_admin_user(user: User = Depends(get_user_from_token)) -> User:
 # ── Routes ───────────────────────────────────────────────────────────────────
 
 @router.post("/register", response_model=TokenResponse, status_code=201)
-async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)):
+async def register(body: RegisterRequest, response: Response, db: AsyncSession = Depends(get_db)):
     # Basic email format check
     clean_email = body.email.strip().lower()
     if "@" not in clean_email or "." not in clean_email.split("@")[-1]:
@@ -160,6 +190,7 @@ async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)):
     await db.refresh(user)
 
     token = create_access_token({"sub": user.id})
+    _set_auth_cookie(response, token)
     return TokenResponse(
         access_token=token,
         token=token,
@@ -168,7 +199,7 @@ async def register(body: RegisterRequest, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/login", response_model=TokenResponse)
-async def login(body: LoginRequest, request: Request, db: AsyncSession = Depends(get_db)):
+async def login(body: LoginRequest, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
     clean_email = body.email.strip().lower()
     result = await db.execute(select(User).where(User.email == clean_email))
     user = result.scalar_one_or_none()
@@ -176,17 +207,20 @@ async def login(body: LoginRequest, request: Request, db: AsyncSession = Depends
     client_ip = request.client.host if request.client else None
 
     if not user or not verify_password(body.password, user.hashed_password):
-        # Audit failed login attempt
-        fail_log = AuditLog(
-            user_id=user.id if user else "anonymous",
-            action="auth.failure",
-            category="auth",
-            description=f"Failed login attempt for email '{clean_email}'",
-            status="failure",
-            ip_address=client_ip,
-        )
-        db.add(fail_log)
-        await db.commit()
+        # Audit failed login attempt without violating users.id FK when user does not exist
+        if user:
+            fail_log = AuditLog(
+                user_id=user.id,
+                action="auth.failure",
+                category="auth",
+                description=f"Failed login attempt for email '{clean_email}'",
+                status="failure",
+                ip_address=client_ip,
+            )
+            db.add(fail_log)
+            await db.commit()
+        else:
+            logger.warning(f"Failed login attempt for unknown email '{clean_email}' from {client_ip}")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
 
     if not user.is_active:
@@ -205,6 +239,7 @@ async def login(body: LoginRequest, request: Request, db: AsyncSession = Depends
     await db.commit()
 
     token = create_access_token({"sub": user.id})
+    _set_auth_cookie(response, token)
     return TokenResponse(
         access_token=token,
         token=token,
@@ -215,14 +250,15 @@ async def login(body: LoginRequest, request: Request, db: AsyncSession = Depends
 @router.post("/logout")
 async def logout(
     request: Request,
+    response: Response,
     user: User = Depends(get_user_from_token),
     db: AsyncSession = Depends(get_db),
 ):
     """Securely invalidate active JWT session token and log logout event."""
-    auth = request.headers.get("Authorization", "")
-    token = auth.split(" ", 1)[1].strip() if " " in auth else auth
+    token = _extract_bearer_or_cookie_token(request) or ""
 
     revoked = await revoke_token(token, db)
+    response.delete_cookie("p2p_access_token", path="/")
 
     db.add(AuditLog(
         user_id=user.id,

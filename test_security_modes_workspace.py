@@ -158,8 +158,9 @@ async def run_security_modes_workspace_tests():
             headers=auth_headers,
         )
         assert build_res.status_code == 200
-        files_written = build_res.json().get("files_generated", [])
-        assert len(files_written) >= 5, f"Expected at least 5 files written, got {len(files_written)}"
+        build_data = build_res.json()
+        files_written = build_data.get("files") or []
+        assert len(files_written) >= 5, f"Expected at least 5 files written, got {len(files_written)} ({build_data})"
         logger.info(f"✓ Generated {len(files_written)} workspace files: {files_written}")
 
         # Fetch workspace files via orchestrator route (recursive scan)

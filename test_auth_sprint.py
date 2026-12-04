@@ -150,10 +150,12 @@ async def run_auth_sprint_tests():
 
         # ── Test 7: Logout / Unauthenticated Test ─────────────────────────────
         logger.info("\n=== Running Test 7: Logout / Unauthenticated Request Test ===")
-        # Without Authorization header
+        logout_res = await client.post("/api/auth/logout", headers=auth_headers)
+        assert logout_res.status_code == 200, f"Logout failed: {logout_res.text}"
+        # After logout (revoked token + cleared session cookie), /me rejects with 401
         unauth_res = await client.get("/api/auth/me")
         assert unauth_res.status_code == 401, f"Expected 401, got {unauth_res.status_code}"
-        logger.info("✓ Request without token properly rejected with 401 Unauthorized")
+        logger.info("✓ Logout and unauthenticated request properly rejected with 401 Unauthorized")
 
         # With empty bearer token
         empty_auth_res = await client.get("/api/auth/me", headers={"Authorization": "Bearer "})

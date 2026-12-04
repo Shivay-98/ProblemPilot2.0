@@ -329,11 +329,12 @@ class ExecutionEngine:
 
         # Execution mode evaluation: Docker Container vs Local Dev Subprocess
         mode = getattr(settings, "EXECUTION_MODE", "auto")
+        is_production = getattr(settings, "APP_ENV", "development").lower() == "production"
         docker_ready = ContainerSandboxEngine.is_docker_available()
 
-        if mode == "docker" or (mode == "auto" and not getattr(settings, "ALLOW_INSECURE_LOCAL_FALLBACK", False)):
+        if is_production or mode == "docker" or (mode == "auto" and not getattr(settings, "ALLOW_INSECURE_LOCAL_FALLBACK", False)):
             if not docker_ready:
-                proc_obj.status = "failed"
+                proc_obj.status = "blocked"
                 proc_obj.error_message = (
                     "CONTAINER_EXECUTION_UNAVAILABLE: Docker daemon is not running or not installed on the host. "
                     "In compliance with production security policy, untrusted public code execution is blocked. "
