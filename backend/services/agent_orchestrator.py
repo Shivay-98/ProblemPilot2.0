@@ -387,7 +387,7 @@ class AgentOrchestrator:
                 action_params=consume_params,
             )
 
-        # Build files
+        # Build files transactionally
         result = await self.workspace_builder.build_and_persist_workspace(
             db=db,
             project_id=project.id,
@@ -398,12 +398,16 @@ class AgentOrchestrator:
             use_ai=use_ai,
         )
 
-        wf = await self.approval_engine.get_or_create_workflow(db, project.id, user.id, "project", user.operating_mode)
-        wf.state = "in_progress"
-        wf.current_step = "build_workspace"
-        project.status = "in_progress"
-        project.current_stage = "build"
-        await db.commit()
+        try:
+            wf = await self.approval_engine.get_or_create_workflow(db, project.id, user.id, "project", user.operating_mode)
+            wf.state = "in_progress"
+            wf.current_step = "build_workspace"
+            project.status = "in_progress"
+            project.current_stage = "build"
+            await db.commit()
+        except Exception as wf_exc:
+            await db.rollback()
+            logger.warning("Workflow status update warning after build for %s: %s", project.id, wf_exc)
 
         ai_note = " with AI synthesis" if result.get("ai_generated") else " with blueprint synthesis"
         return {
@@ -413,6 +417,10 @@ class AgentOrchestrator:
             "files_written": len(result["files_written"]),
             "files": result["files_written"],
             "ai_generated": result.get("ai_generated", False),
+            "detected_framework": result.get("detected_framework", "fastapi_static"),
+            "validation": result.get("validation"),
+            "snapshot_version": result.get("snapshot_version"),
+            "preserved_existing": result.get("preserved_existing", False),
             "message": f"Successfully generated {result['total_files']} files{ai_note} in isolated workspace.",
         }
 
@@ -432,11 +440,11 @@ class AgentOrchestrator:
             raise ValueError("Project not found")
 
         workspace_dir = self.workspace_builder.get_workspace_dir(project.id, project.name)
-        server_file = workspace_dir / "server.py"
+        from backend.services.execution_engine import ExecutionEngine
+        entry_point = ExecutionEngine.detect_entry_point(workspace_dir)
 
-        # If files have not been generated yet, never generate files here.
-        # Return a clear response that code generation is required first.
-        if not workspace_dir.exists() or not server_file.exists():
+        # If no runnable files have been generated yet, return clear guidance without generating code here.
+        if not workspace_dir.exists() or not entry_point:
             return {
                 "project_id": project.id,
                 "code_generation_required": True,

@@ -58,7 +58,15 @@ def extract_json_from_llm(text: Optional[str]) -> Any:
         except Exception:
             pass
 
-    # If an object is the primary structure
+    # If an object is the primary structure (string-literal aware balanced scan first)
+    from backend.services.code_validator import _extract_balanced_json_slice
+    balanced_obj = _extract_balanced_json_slice(cleaned)
+    if balanced_obj:
+        try:
+            return json.loads(balanced_obj)
+        except Exception:
+            pass
+
     if first_brace != -1 and last_brace != -1:
         candidate = cleaned[first_brace:last_brace + 1]
         try:
@@ -283,108 +291,48 @@ async def analyze_with_ai(
     system_prompt: Optional[str] = None,
     temperature: float = 0.3,
     max_tokens: int = 2048,
+    timeout_seconds: float = 90.0,
+    json_mode: bool = False,
 ) -> Optional[str]:
-    """Execute analysis via configured AI provider (OpenRouter, Google AI Studio, or Anthropic)."""
+    """Execute analysis via configured AI provider with retries, timeouts, and fallback."""
     if not settings.ai_configured:
         logger.warning("AI provider not configured")
         _set_ai_status("not_configured", settings.AI_PROVIDER, detail="No AI provider API key configured")
         return None
 
-    sys_msg = system_prompt or "You are an elite software architect and opportunity discovery engine. Return accurate, high-quality, strictly formatted output without conversational filler."
+    from backend.services.ai_provider import invoke_ai_detailed
+
     bounded_max_tokens = max(128, min(int(max_tokens or 2048), 4096))
+    result = await invoke_ai_detailed(
+        prompt,
+        system_prompt=system_prompt,
+        temperature=temperature,
+        max_tokens=bounded_max_tokens,
+        timeout_seconds=timeout_seconds,
+        json_mode=json_mode,
+    )
+    if result.ok:
+        _set_ai_status("ok", result.provider, 200)
+        return result.content
 
-    try:
-        # If explicitly Google AI Studio or only Google API key provided
-        if settings.AI_PROVIDER == "google" or (settings.effective_google_api_key and not settings.OPENROUTER_API_KEY):
-            res_text = await _call_google_ai_studio(prompt, sys_msg=sys_msg, temperature=temperature)
-            if res_text:
-                _set_ai_status("ok", "google", 200)
-                return res_text
-            _set_ai_status("provider_error", "google", detail="Google AI Studio returned empty response")
-            if settings.OPENROUTER_API_KEY:
-                logger.info("Google AI Studio did not return content, attempting OpenRouter fallback...")
+    if result.status_code in (401, 403):
+        _set_ai_status("auth_error", result.provider, result.status_code, result.error)
+    elif result.status_code == 402:
+        _set_ai_status("credits_exhausted", result.provider, 402, result.error)
+    elif result.status_code == 429:
+        _set_ai_status("rate_limited", result.provider, 429, result.error)
+    elif result.error_code == "AI_TIMEOUT":
+        _set_ai_status("timeout", result.provider, None, result.error)
+    elif result.error_code == "EMPTY_AI_RESPONSE":
+        _set_ai_status("empty_response", result.provider, result.status_code, result.error)
+    else:
+        _set_ai_status("provider_error", result.provider, result.status_code, result.error)
 
-        # If OpenRouter is configured or selected
-        if settings.AI_PROVIDER == "openrouter" or settings.OPENROUTER_API_KEY:
-            async with httpx.AsyncClient(timeout=75.0) as client:
-                res = await client.post(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {settings.OPENROUTER_API_KEY}",
-                        "HTTP-Referer": "https://problempilot.ai",
-                        "X-Title": "ProblemPilot AI",
-                        "Content-Type": "application/json",
-                    },
-                    json={
-                        "model": settings.OPENROUTER_MODEL,
-                        "messages": [
-                            {"role": "system", "content": sys_msg},
-                            {"role": "user", "content": prompt},
-                        ],
-                        "temperature": temperature,
-                        "max_tokens": bounded_max_tokens,
-                    },
-                )
-                if res.status_code == 200:
-                    data = res.json()
-                    choices = data.get("choices", [])
-                    if choices:
-                        _set_ai_status("ok", "openrouter", 200)
-                        return choices[0].get("message", {}).get("content", "")
-                    _set_ai_status("empty_response", "openrouter", 200, "No completion choices returned")
-                elif res.status_code == 401:
-                    _set_ai_status("auth_error", "openrouter", 401, "Invalid OpenRouter API key")
-                    logger.error("OpenRouter authentication error (HTTP 401); skipping retries.")
-                elif res.status_code == 402:
-                    _set_ai_status("credits_exhausted", "openrouter", 402, "OpenRouter credit or token budget exceeded")
-                    logger.error("OpenRouter credit/budget limit (HTTP 402); skipping retries.")
-                elif res.status_code == 429:
-                    _set_ai_status("rate_limited", "openrouter", 429, "OpenRouter rate limit exceeded")
-                    logger.warning("OpenRouter rate limit (HTTP 429); skipping retries.")
-                else:
-                    _set_ai_status("provider_error", "openrouter", res.status_code, res.text[:200])
-                    logger.error(f"OpenRouter API returned status {res.status_code}: {res.text[:200]}")
-
-                if res.status_code in (401, 402, 429) and settings.effective_google_api_key:
-                    logger.info("Attempting Google AI Studio fallback...")
-                    google_res = await _call_google_ai_studio(prompt, sys_msg=sys_msg, temperature=temperature)
-                    if google_res:
-                        _set_ai_status("ok", "google", 200)
-                        return google_res
-
-            # Fallback to Google AI Studio if OpenRouter failed with other non-200 status
-            if settings.effective_google_api_key:
-                google_res = await _call_google_ai_studio(prompt, sys_msg=sys_msg, temperature=temperature)
-                if google_res:
-                    _set_ai_status("ok", "google", 200)
-                    return google_res
-
-        elif settings.AI_PROVIDER == "anthropic":
-            import anthropic
-            client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
-            response = client.messages.create(
-                model="claude-sonnet-4-20250514",
-                max_tokens=bounded_max_tokens,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            _set_ai_status("ok", "anthropic", 200)
-            return response.content[0].text
-    except httpx.TimeoutException as e:
-        _set_ai_status("timeout", settings.AI_PROVIDER, detail=str(e))
-        logger.warning(f"AI provider request timed out: {e}")
-    except Exception as e:
-        _set_ai_status("provider_error", settings.AI_PROVIDER, detail=str(e)[:200])
-        logger.error(f"AI analysis failed: {e}")
-        # Final safety fallback to Google AI Studio if available
-        if settings.effective_google_api_key:
-            try:
-                google_res = await _call_google_ai_studio(prompt, sys_msg=sys_msg, temperature=temperature)
-                if google_res:
-                    _set_ai_status("ok", "google", 200)
-                    return google_res
-            except Exception:
-                pass
-        return None
+    if settings.effective_google_api_key:
+        google_res = await _call_google_ai_studio(prompt, sys_msg=system_prompt, temperature=temperature)
+        if google_res:
+            _set_ai_status("ok", "google", 200)
+            return google_res
     return None
 
 

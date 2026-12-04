@@ -12,6 +12,7 @@ import pytest
 import httpx
 from httpx import AsyncClient, ASGITransport
 
+from sqlalchemy import select
 from backend.main import app
 from backend.config import settings
 from backend.database import AsyncSessionLocal
@@ -34,11 +35,23 @@ def _enable_local_preview_fallback():
 
 async def _ensure_test_users():
     from sqlalchemy import select
+    # Ensure no orphaned processes from prior tests block quota checks
+    for proc in list(execution_engine.get_active_processes_for_user("user-p13-alpha")):
+        execution_engine.stop_project(proc.project_id, "user-p13-alpha")
+
     async with AsyncSessionLocal() as db:
         res_a = await db.execute(select(User).where(User.id == "user-p13-alpha"))
         u_a = res_a.scalar_one_or_none()
         if u_a is None:
-            u_a = User(id="user-p13-alpha", email="alpha_p13@example.com", username="alpha_p13", hashed_password="pw-pre-hashed", operating_mode="autonomous", tier="pro", is_active=True)
+            u_a = User(
+                id="user-p13-alpha",
+                email="alpha_p13@example.com",
+                username="alpha_p13",
+                hashed_password="pw-pre-hashed",
+                operating_mode="autonomous",
+                tier="pro",
+                is_active=True,
+            )
             db.add(u_a)
         else:
             u_a.operating_mode = "autonomous"
@@ -48,9 +61,20 @@ async def _ensure_test_users():
         res_b = await db.execute(select(User).where(User.id == "user-p13-beta"))
         u_b = res_b.scalar_one_or_none()
         if u_b is None:
-            u_b = User(id="user-p13-beta", email="beta_p13@example.com", username="beta_p13", hashed_password="pw-pre-hashed", operating_mode="autonomous", tier="pro", is_active=True)
+            u_b = User(
+                id="user-p13-beta",
+                email="beta_p13@example.com",
+                username="beta_p13",
+                hashed_password="pw-pre-hashed",
+                operating_mode="autonomous",
+                tier="free",
+                is_active=True,
+            )
             db.add(u_b)
-        await db.commit()
+        try:
+            await db.commit()
+        except Exception:
+            await db.rollback()
 
     token_a = create_access_token({"sub": "user-p13-alpha", "email": "alpha_p13@example.com"})
     token_b = create_access_token({"sub": "user-p13-beta", "email": "beta_p13@example.com"})

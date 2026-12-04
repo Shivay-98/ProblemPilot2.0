@@ -50,6 +50,15 @@ class ContainerSandboxEngine:
             return False
 
     @classmethod
+    def select_runtime_image(cls, runtime_type: str = "fastapi", image: Optional[str] = None) -> str:
+        """Choose appropriate sandbox base image matching the detected project runtime."""
+        if image:
+            return image
+        if runtime_type == "node":
+            return "node:20-slim"
+        return settings.CONTAINER_IMAGE
+
+    @classmethod
     def build_docker_run_args(
         cls,
         container_name: str,
@@ -60,11 +69,12 @@ class ContainerSandboxEngine:
         cpu_limit: Optional[float] = None,
         memory_mb: Optional[int] = None,
         pids_limit: Optional[int] = None,
+        runtime_type: str = "fastapi",
     ) -> List[str]:
         """
         Construct hardened docker run CLI arguments implementing defense-in-depth isolation.
         """
-        image_name = image or settings.CONTAINER_IMAGE
+        image_name = cls.select_runtime_image(runtime_type=runtime_type, image=image)
         cpus = cpu_limit or settings.CONTAINER_CPU_LIMIT
         mem_mb = memory_mb or settings.MAX_MEMORY_MB
         pids = pids_limit or settings.CONTAINER_PIDS_LIMIT

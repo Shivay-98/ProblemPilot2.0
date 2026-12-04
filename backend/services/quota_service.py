@@ -139,6 +139,7 @@ class QuotaService:
         user: User,
         action_type: str,
         units: int = 1,
+        exclude_project_id: Optional[str] = None,
     ) -> None:
         """
         Check whether an intended operation is permitted under the user's active tier policy.
@@ -217,10 +218,13 @@ class QuotaService:
                         },
                     )
 
-        # Check concurrent execution limit
+        # Check concurrent execution limit (exclude the target project if restarting it)
         if action_type == "start_preview":
             from backend.services.execution_engine import execution_engine
-            running_procs = execution_engine.get_active_processes_for_user(user.id)
+            running_procs = [
+                p for p in execution_engine.get_active_processes_for_user(user.id)
+                if not exclude_project_id or p.project_id != exclude_project_id
+            ]
             max_concurrent = policy.get("max_concurrent_executions", 1)
             if len(running_procs) >= max_concurrent:
                 raise HTTPException(
