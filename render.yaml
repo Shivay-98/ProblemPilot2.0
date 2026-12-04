@@ -2,6 +2,7 @@ services:
   - type: web
     name: problempilot-ai
     runtime: docker
+    plan: free
     dockerfilePath: ./Dockerfile
     dockerContext: .
     healthCheckPath: /api/health
