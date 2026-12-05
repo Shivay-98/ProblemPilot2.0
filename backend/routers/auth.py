@@ -180,20 +180,23 @@ async def register(body: RegisterRequest, response: Response, db: AsyncSession =
     )
     db.add(user)
 
-    # Audit log
-    log = AuditLog(
-        user_id=user_id,
-        action="register",
-        category="auth",
-        description=safe_db_str(f"User registered: {clean_username}"),
-    )
-    db.add(log)
-
     try:
+        # Flush User before AuditLog so PostgreSQL/Neon FK on audit_logs.user_id sees the parent row first
+        await db.flush()
+        log = AuditLog(
+            user_id=user_id,
+            action="register",
+            category="auth",
+            description=safe_db_str(f"User registered: {clean_username}"),
+        )
+        db.add(log)
         await db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         await db.rollback()
-        raise HTTPException(status_code=409, detail="Email or username already registered")
+        err_msg = str(getattr(exc, "orig", exc)).lower()
+        if "unique" in err_msg or "duplicate" in err_msg:
+            raise HTTPException(status_code=409, detail="Email or username already registered")
+        raise
     await db.refresh(user)
 
     token = create_access_token({"sub": user.id})

@@ -362,6 +362,26 @@ async def test_register_integrity_error_returns_409_and_handler_exposes_error_ty
             assert resp.status_code == 409
             assert "already registered" in resp.json()["detail"]
 
+    # Verify non-unique IntegrityError (e.g. FK violation) is NOT misreported as 409 duplicate email
+    uid2 = f"fk-{uuid.uuid4().hex[:8]}"
+    with patch(
+        "sqlalchemy.ext.asyncio.AsyncSession.commit",
+        side_effect=IntegrityError("INSERT INTO audit_logs", {}, Exception("foreign key constraint violated")),
+    ):
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            fk_resp = await client.post(
+                "/api/auth/register",
+                json={
+                    "email": f"{uid2}@example.com",
+                    "username": uid2,
+                    "password": "Password123!",
+                    "full_name": "FK Error User",
+                },
+            )
+            assert fk_resp.status_code == 500
+            assert fk_resp.json()["code"] == "DATABASE_ERROR"
+            assert fk_resp.json()["error_type"] == "IntegrityError"
+
     # Verify global SQLAlchemy handler preserves code/detail and adds safe error_type
     from starlette.requests import Request
     fake_req = Request({"type": "http", "method": "POST", "path": "/api/test", "headers": []})
@@ -371,4 +391,68 @@ async def test_register_integrity_error_returns_409_and_handler_exposes_error_ty
     assert body["code"] == "DATABASE_ERROR"
     assert body["error_type"] == "OperationalError"
     assert body["detail"] == "A database operation failed cleanly and was rolled back. Please retry."
+
+
+@pytest.mark.asyncio
+async def test_register_and_login_with_foreign_keys_enforced(tmp_path):
+    """Ensure User is flushed before AuditLog so PostgreSQL/FK-strict DBs succeed on register + login."""
+    from sqlalchemy import event
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+    from backend.database import get_db
+    from backend.main import app
+
+    db_file = tmp_path / "fk_enforced.db"
+    fk_engine = create_async_engine(
+        f"sqlite+aiosqlite:///{db_file.as_posix()}",
+        connect_args={"check_same_thread": False},
+    )
+
+    @event.listens_for(fk_engine.sync_engine, "connect")
+    def _enable_sqlite_fks(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    async with fk_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    FKSessionLocal = async_sessionmaker(fk_engine, class_=AsyncSession, expire_on_commit=False)
+
+    async def _override_get_db():
+        async with FKSessionLocal() as session:
+            try:
+                yield session
+            except Exception:
+                await session.rollback()
+                raise
+            finally:
+                await session.close()
+
+    app.dependency_overrides[get_db] = _override_get_db
+    uid = f"fkuser-{uuid.uuid4().hex[:8]}"
+    email = f"{uid}@example.com"
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            reg_res = await client.post(
+                "/api/auth/register",
+                json={
+                    "email": email,
+                    "username": uid,
+                    "password": "Password123!",
+                    "full_name": "FK Enforced User",
+                },
+            )
+            assert reg_res.status_code == 201, reg_res.text
+            assert reg_res.json()["user"]["email"] == email
+
+            login_res = await client.post(
+                "/api/auth/login",
+                json={"email": email, "password": "Password123!"},
+            )
+            assert login_res.status_code == 200, login_res.text
+            assert login_res.json()["user"]["email"] == email
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        await fk_engine.dispose()
+
 
