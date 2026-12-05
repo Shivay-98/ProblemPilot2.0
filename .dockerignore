@@ -12,7 +12,9 @@ credentials.json
 .claudeignore
 CLAUDE.md
 
-# Local Virtualenvs & Caches
+# Local Tooling & Caches
+.agents/
+skills-lock.json
 venv/
 .venv/
 env/
@@ -30,10 +32,13 @@ data/
 scratch/
 *.log
 
-# Node build outputs (rebuilt cleanly in container Stage 1)
-web/node_modules/
-web/.next/
-web/out/
+# Next.js frontend is deployed independently to Vercel
+web/
+
+# Tests & Docs
+tests/
+test_*.py
+FINAL_COMPLETION_REPORT.md
 
 # IDE & OS
 .vscode/

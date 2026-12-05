@@ -113,6 +113,43 @@ class WorkspaceBuilder:
         return cls.get_workspace_dir(project_id=project_id, project_name=project_name)
 
     @staticmethod
+    async def hydrate_workspace_from_db(
+        db: AsyncSession,
+        project_id: str,
+        workspace_dir: Path,
+    ) -> int:
+        """
+        Hydrate persisted ProjectFile rows onto disk when workspace_dir has no active source files
+        (e.g., after container restart or on ephemeral PaaS filesystems like Render).
+        Returns the number of files written.
+        """
+        from pathlib import PurePosixPath
+        if workspace_dir.exists() and any(code_modification_engine.iter_workspace_files(workspace_dir)):
+            return 0
+
+        files_res = await db.execute(select(ProjectFile).where(ProjectFile.project_id == project_id))
+        db_files = files_res.scalars().all()
+        if not db_files:
+            return 0
+
+        workspace_dir.mkdir(parents=True, exist_ok=True)
+        resolved_root = workspace_dir.resolve()
+        count = 0
+        for pf in db_files:
+            rel_clean = (pf.path or "").replace("\\", "/").lstrip("./")
+            if not rel_clean or ".." in PurePosixPath(rel_clean).parts:
+                continue
+            dest = (resolved_root / rel_clean).resolve()
+            try:
+                dest.relative_to(resolved_root)
+            except ValueError:
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(pf.content or "", encoding="utf-8")
+            count += 1
+        return count
+
+    @staticmethod
     def generate_project_source_files(
         project_name: str,
         blueprint: Dict[str, Any],

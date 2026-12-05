@@ -97,6 +97,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = () => {
+    void api.logout();
     api.setToken(null);
     api.setUser(null);
     setUser(null);

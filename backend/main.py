@@ -10,11 +10,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import SQLAlchemyError
 
 from backend.config import settings
-from backend.database import init_db, close_db, get_db
+from backend.database import init_db, close_db, get_db, is_sqlite
 
 # Configure logging
 logging.basicConfig(
@@ -27,14 +28,19 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown events."""
-    logger.info(f"Starting {settings.APP_NAME}")
+    logger.info(f"Starting {settings.APP_NAME} (env={settings.APP_ENV})")
     settings.validate_production_security()
+    if settings.is_production and "localhost" in (settings.FRONTEND_URL or "").lower():
+        logger.warning(
+            "FRONTEND_URL is set to '%s' in production. Set FRONTEND_URL to your Vercel URL so CORS and GitHub OAuth redirects work properly.",
+            settings.FRONTEND_URL,
+        )
     settings.setup_directories()
     await init_db()
-    logger.info("Database initialized")
+    logger.info("Database initialized (dialect=%s)", "sqlite" if is_sqlite else "postgresql")
     logger.info(f"AI configured: {settings.ai_configured} ({settings.AI_PROVIDER})")
     logger.info(f"Search configured: {settings.search_configured} ({settings.SEARCH_PROVIDER})")
-    logger.info(f"GitHub configured: {settings.github_configured}")
+    logger.info(f"GitHub configured: {settings.github_configured} (callback={settings.GITHUB_REDIRECT_URI})")
     yield
     logger.info("Shutting down - cleaning up running sandbox processes")
     from backend.services.execution_engine import execution_engine
@@ -51,10 +57,10 @@ app = FastAPI(
 )
 
 # CORS — secure origins for browser with credentials
-_allowed_origins = list(dict.fromkeys([*settings.CORS_ORIGINS, settings.FRONTEND_URL]))
+_allowed_origins = settings.effective_cors_origins
 _dev_origin_regex = (
     r"https?://(localhost|127\.0\.0\.1)(:\d+)?"
-    if settings.APP_ENV.lower() != "production"
+    if not settings.is_production
     else None
 )
 app.add_middleware(
@@ -175,10 +181,9 @@ app.include_router(editor.router)
 app.include_router(benchmarks.router)
 
 
-# ── API Health Check ─────────────────────────────────────────────────────────
+# ── API Health Checks ────────────────────────────────────────────────────────
 @app.get("/api/health")
 async def health(db: AsyncSession = Depends(get_db)):
-    from sqlalchemy import text
     db_status = "connected"
     overall_status = "healthy"
     try:
@@ -193,6 +198,7 @@ async def health(db: AsyncSession = Depends(get_db)):
         "service": settings.APP_NAME,
         "environment": settings.APP_ENV,
         "database": db_status,
+        "dialect": "sqlite" if is_sqlite else "postgresql",
         "integrations": {
             "ai": {
                 "configured": settings.ai_configured,
@@ -204,6 +210,25 @@ async def health(db: AsyncSession = Depends(get_db)):
             "github": {"configured": settings.github_configured},
         },
     }
+
+
+@app.get("/api/health/ready")
+async def readiness(db: AsyncSession = Depends(get_db)):
+    """Database connectivity readiness probe for Render health checks and load balancers."""
+    try:
+        await db.execute(text("SELECT 1"))
+        return {
+            "status": "ready",
+            "database": "ok",
+            "dialect": "sqlite" if is_sqlite else "postgresql",
+            "environment": settings.APP_ENV,
+        }
+    except Exception as exc:
+        logger.error("Readiness database check failed: %s", exc)
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unready", "database": "error"},
+        )
 
 
 @app.get("/api/audit")
@@ -218,10 +243,10 @@ async def get_audit_alias(
     return await list_audit_trail(category=category, limit=limit, user=user, db=db)
 
 
-# ── Static Files (Frontend) ─────────────────────────────────────────────────
+# ── Static Files (Legacy Frontend Optional in Production) ────────────────────
 frontend_dir = Path(__file__).resolve().parent.parent / "frontend"
 
-if frontend_dir.exists():
+if settings.SERVE_LEGACY_FRONTEND and frontend_dir.exists():
     app.mount("/assets", StaticFiles(directory=str(frontend_dir / "assets")), name="assets")
     app.mount("/css", StaticFiles(directory=str(frontend_dir / "css")), name="css")
     app.mount("/js", StaticFiles(directory=str(frontend_dir / "js")), name="js")
@@ -230,7 +255,6 @@ if frontend_dir.exists():
     async def serve_spa(full_path: str):
         """Serve the SPA for all non-API routes."""
         if full_path == "api" or full_path.startswith("api/"):
-            from fastapi import HTTPException
             raise HTTPException(status_code=404, detail="API endpoint not found")
         # Check if a static file exists
         file_path = frontend_dir / full_path
@@ -238,3 +262,15 @@ if frontend_dir.exists():
             return FileResponse(str(file_path))
         # Fall back to index.html for SPA routing
         return FileResponse(str(frontend_dir / "index.html"))
+else:
+    @app.get("/")
+    async def api_root():
+        """Root metadata endpoint when Next.js frontend is hosted separately (e.g. Vercel)."""
+        return {
+            "service": settings.APP_NAME,
+            "status": "online",
+            "environment": settings.APP_ENV,
+            "frontend_url": settings.FRONTEND_URL,
+            "health": "/api/health",
+            "readiness": "/api/health/ready",
+        }

@@ -247,8 +247,9 @@ async def teach_concept(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    # Load actual workspace files recursively if available
+    # Load actual workspace files recursively if available (hydrating from DB after ephemeral container restarts)
     workspace_dir = orchestrator.workspace_builder.get_workspace_dir(project.id, project.name)
+    await orchestrator.workspace_builder.hydrate_workspace_from_db(db, project.id, workspace_dir)
     files_context = {}
     EXCLUDE_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules", ".pytest_cache"}
     if workspace_dir.exists():
@@ -334,6 +335,7 @@ async def get_project_files_endpoint(
         raise HTTPException(status_code=404, detail="Project not found")
 
     workspace_dir = orchestrator.workspace_builder.get_workspace_dir(project.id, project.name)
+    await orchestrator.workspace_builder.hydrate_workspace_from_db(db, project.id, workspace_dir)
     files = []
     EXCLUDE_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules", ".pytest_cache"}
 
@@ -387,6 +389,7 @@ async def read_project_file_endpoint(
         raise HTTPException(status_code=404, detail="Project not found")
 
     workspace_dir = orchestrator.workspace_builder.get_workspace_dir(project.id, project.name)
+    await orchestrator.workspace_builder.hydrate_workspace_from_db(db, project.id, workspace_dir)
     target = (workspace_dir / file_path).resolve()
 
     if not str(target).startswith(str(workspace_dir.resolve())):

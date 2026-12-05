@@ -440,6 +440,7 @@ class AgentOrchestrator:
             raise ValueError("Project not found")
 
         workspace_dir = self.workspace_builder.get_workspace_dir(project.id, project.name)
+        await self.workspace_builder.hydrate_workspace_from_db(db, project.id, workspace_dir)
         from backend.services.execution_engine import ExecutionEngine
         entry_point = ExecutionEngine.detect_entry_point(workspace_dir)
 
@@ -526,6 +527,7 @@ class AgentOrchestrator:
             }
 
         workspace_dir = self.workspace_builder.get_workspace_dir(project.id, project.name)
+        await self.workspace_builder.hydrate_workspace_from_db(db, project.id, workspace_dir)
         target_name = repo_name or project.github_repo_name or project.name.lower().replace(" ", "-")
 
         # 1. Scan files recursively for exposed secrets
@@ -659,6 +661,7 @@ class AgentOrchestrator:
             raise ValueError("Project not found")
 
         workspace_dir = self.workspace_builder.get_workspace_dir(project.id, project.name)
+        await self.workspace_builder.hydrate_workspace_from_db(db, project.id, workspace_dir)
         action_params = {"provider": provider}
 
         # 1. Enforce human-in-the-loop approval
@@ -785,6 +788,7 @@ class AgentOrchestrator:
         blueprint = project.blueprint or {}
         tech_stack = project.tech_stack or {}
         workspace_dir = self.workspace_builder.get_workspace_dir(project.id, project.name)
+        await self.workspace_builder.hydrate_workspace_from_db(db, project.id, workspace_dir)
         existing_files = [f.name for f in workspace_dir.glob("*") if f.is_file() and not f.name.startswith(".")] if workspace_dir.exists() else []
 
         system_prompt = f"""You are ProblemPilot AI Workspace Copilot & Chief Software Architect.

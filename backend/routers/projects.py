@@ -577,7 +577,8 @@ async def download_project_zip(
 
     from backend.services.workspace_builder import WorkspaceBuilder
     workspace_dir = WorkspaceBuilder.get_workspace_dir(project.id, project.name)
-    if not workspace_dir.exists():
+    await WorkspaceBuilder.hydrate_workspace_from_db(db, project.id, workspace_dir)
+    if not workspace_dir.exists() or not any(p.is_file() for p in workspace_dir.rglob("*")):
         raise HTTPException(status_code=404, detail="Project workspace has not been generated yet")
 
     zip_buffer = io.BytesIO()

@@ -204,6 +204,13 @@ class ProjectProcess:
             return False
         return self.process.poll() is None
 
+    @property
+    def uptime_seconds(self) -> int:
+        """Elapsed execution time in seconds while process is alive."""
+        if not self.started_at or not self.is_alive():
+            return 0
+        return max(0, int((datetime.now(timezone.utc) - self.started_at).total_seconds()))
+
 
 class ExecutionEngine:
     """
@@ -739,11 +746,18 @@ class ExecutionEngine:
         if not permitted:
             proc_obj.status = "blocked"
             proc_obj.stage = "blocked"
-            proc_obj.error_message = (
-                "CONTAINER_EXECUTION_UNAVAILABLE: Docker daemon is not running or not installed on the host. "
-                "In compliance with production security policy, untrusted public code execution is blocked. "
-                "To enable restricted local execution for internal testing, set ALLOW_INSECURE_LOCAL_FALLBACK=True in .env."
-            )
+            if settings.is_production:
+                proc_obj.error_message = (
+                    "CONTAINER_EXECUTION_UNAVAILABLE: Docker sandbox isolation is not available on this managed PaaS host. "
+                    "In-app Live Preview of arbitrary code is disabled in strict production mode; "
+                    "you can still run verification tests, download the ZIP bundle, push to GitHub, or deploy directly to Vercel/Render."
+                )
+            else:
+                proc_obj.error_message = (
+                    "CONTAINER_EXECUTION_UNAVAILABLE: Docker daemon is not running or not installed on the host. "
+                    "In compliance with production security policy, untrusted public code execution is blocked. "
+                    "To enable restricted local execution for internal testing, set ALLOW_INSECURE_LOCAL_FALLBACK=True in .env."
+                )
             proc_obj.append_system(proc_obj.error_message)
             logger.error("Blocked preview startup for project %s: %s", project_id, proc_obj.error_message)
             return {

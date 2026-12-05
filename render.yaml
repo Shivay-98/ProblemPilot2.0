@@ -1,11 +1,11 @@
 services:
   - type: web
-    name: problempilot-ai
+    name: problempilot-api
     runtime: docker
     plan: free
     dockerfilePath: ./Dockerfile
     dockerContext: .
-    healthCheckPath: /api/health
+    healthCheckPath: /api/health/ready
     envVars:
       - key: APP_ENV
         value: production
@@ -13,14 +13,14 @@ services:
         value: "false"
       - key: COOKIE_SECURE
         value: "true"
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
+      - key: SERVE_LEGACY_FRONTEND
+        value: "false"
       - key: ALLOW_INSECURE_LOCAL_FALLBACK
         value: "false"
       - key: EXECUTION_MODE
         value: docker
-      - key: BACKEND_URL
-        value: http://127.0.0.1:8000
-      - key: PORT
-        value: "10000"
       - key: SECRET_KEY
         generateValue: true
       - key: GITHUB_OAUTH_STATE_SECRET
@@ -31,6 +31,10 @@ services:
         sync: false
       - key: FRONTEND_URL
         sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: AI_PROVIDER
+        value: openrouter
       - key: OPENROUTER_API_KEY
         sync: false
       - key: GOOGLE_API_KEY
@@ -42,8 +46,6 @@ services:
       - key: GITHUB_CLIENT_ID
         sync: false
       - key: GITHUB_CLIENT_SECRET
-        sync: false
-      - key: GITHUB_REDIRECT_URI
         sync: false
       - key: VERCEL_TOKEN
         sync: false

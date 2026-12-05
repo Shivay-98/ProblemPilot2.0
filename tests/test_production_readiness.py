@@ -1,0 +1,275 @@
+"""
+Production Readiness Verification Tests (Render Backend + Vercel Frontend + Neon PostgreSQL).
+"""
+import shutil
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from alembic import command as alembic_command
+from alembic.config import Config as AlembicConfig
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import create_engine, inspect, select, delete
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import CreateTable
+
+import backend.models  # noqa: F401
+from backend.config import Settings, _FALLBACK_SECRET
+from backend.database import AsyncSessionLocal, Base, init_db, normalize_database_url
+from backend.middleware.rate_limiter import RateLimiterMiddleware
+from backend.models.audit import AuditLog
+from backend.models.project import EditorPlan, Project, ProjectFile
+from backend.models.usage import QuotaPolicy
+from backend.models.user import User
+from backend.routers import editor as editor_router
+from backend.security import create_access_token, hash_password
+from backend.services.execution_engine import ProjectProcess
+from backend.services.workspace_builder import WorkspaceBuilder
+
+
+def test_normalize_database_url_variants():
+    url1, args1 = normalize_database_url(
+        "postgres://u:p@ep-demo.neon.tech:5432/neondb?sslmode=require&channel_binding=require"
+    )
+    assert url1 == "postgresql+asyncpg://u:p@ep-demo.neon.tech:5432/neondb"
+    assert args1.get("ssl") == "require"
+
+    url2, args2 = normalize_database_url("postgresql://u:p@localhost:5432/app")
+    assert url2 == "postgresql+asyncpg://u:p@localhost:5432/app"
+    assert args2 == {}
+
+    url3, args3 = normalize_database_url("sqlite:///./data/test.db")
+    assert url3 == "sqlite+aiosqlite:///./data/test.db"
+    assert args3 == {}
+
+
+def test_production_settings_validation_and_render_defaults():
+    # Missing/ephemeral SECRET_KEY in production must fail
+    bad = Settings(
+        APP_ENV="production",
+        SECRET_KEY=_FALLBACK_SECRET,
+        GITHUB_TOKEN_ENCRYPTION_KEY="b" * 32,
+        GITHUB_OAUTH_STATE_SECRET="c" * 32,
+        _env_file=None,
+    )
+    with pytest.raises(RuntimeError, match="SECRET_KEY"):
+        bad.validate_production_security()
+
+    # Valid production config with RENDER_EXTERNAL_URL & comma-separated CORS_ORIGINS
+    prod_ok = Settings(
+        APP_ENV="production",
+        SECRET_KEY="x" * 40,
+        GITHUB_TOKEN_ENCRYPTION_KEY="y" * 40,
+        GITHUB_OAUTH_STATE_SECRET="z" * 40,
+        FRONTEND_URL="https://problempilot.vercel.app/",
+        RENDER_EXTERNAL_URL="https://problempilot-api.onrender.com/",
+        CORS_ORIGINS="https://problempilot.vercel.app/, https://custom.example.com/",
+        _env_file=None,
+    )
+    prod_ok.validate_production_security()
+    assert prod_ok.DEBUG is False
+    assert prod_ok.HOST == "0.0.0.0"
+    assert prod_ok.TRUST_PROXY_HEADERS is True
+    assert prod_ok.COOKIE_SECURE is True
+    assert prod_ok.SERVE_LEGACY_FRONTEND is False
+    assert prod_ok.GITHUB_REDIRECT_URI == "https://problempilot-api.onrender.com/api/integrations/github/callback"
+    assert "https://problempilot.vercel.app" in prod_ok.effective_cors_origins
+    assert "https://custom.example.com" in prod_ok.effective_cors_origins
+
+
+def test_postgresql_ddl_compiles_for_all_models():
+    dialect = postgresql.dialect()
+    table_names = set(Base.metadata.tables.keys())
+    expected_tables = {
+        "users",
+        "projects",
+        "project_files",
+        "editor_plans",
+        "research_sessions",
+        "research_sources",
+        "problem_candidates",
+        "research_reports",
+        "workflow_states",
+        "approvals",
+        "audit_logs",
+        "deployments",
+        "benchmark_runs",
+        "evaluation_results",
+        "quota_policies",
+        "user_usages",
+        "token_blacklists",
+    }
+    assert expected_tables.issubset(table_names)
+    for table in Base.metadata.tables.values():
+        ddl = str(CreateTable(table).compile(dialect=dialect))
+        assert f"CREATE TABLE {table.name}" in ddl
+
+
+def test_rate_limiter_proxy_ip_extraction():
+    from starlette.requests import Request
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/health",
+        "headers": [(b"x-forwarded-for", b"203.0.113.9, 10.0.0.1")],
+        "client": ("10.0.0.1", 12345),
+    }
+    req = Request(scope)
+    with patch("backend.middleware.rate_limiter.settings.TRUST_PROXY_HEADERS", True):
+        assert RateLimiterMiddleware._extract_client_ip(req) == "203.0.113.9"
+    with patch("backend.middleware.rate_limiter.settings.TRUST_PROXY_HEADERS", False):
+        assert RateLimiterMiddleware._extract_client_ip(req) == "10.0.0.1"
+
+
+def test_project_process_uptime_property():
+    proc = ProjectProcess("p1", "u1", Path("."), 8100, "index.html")
+    assert proc.uptime_seconds == 0
+
+
+def test_alembic_initial_migration_creates_all_tables(tmp_path):
+    db_path = tmp_path / "alembic_verify.db"
+    cfg = AlembicConfig("alembic.ini")
+    cfg.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    alembic_command.upgrade(cfg, "head")
+
+    sync_engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    try:
+        tables = set(inspect(sync_engine).get_table_names())
+        assert "alembic_version" in tables
+        assert {"users", "projects", "project_files", "editor_plans", "quota_policies"}.issubset(tables)
+    finally:
+        sync_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_alembic_stamp_detection_for_existing_databases(tmp_path):
+    from backend import start as backend_start
+    from backend.config import settings
+
+    db_path = tmp_path / "legacy_pre_alembic.db"
+    async_url = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+
+    # Create tables directly via Base.metadata without alembic_version
+    sync_engine = create_engine(f"sqlite:///{db_path.as_posix()}")
+    try:
+        Base.metadata.create_all(sync_engine)
+    finally:
+        sync_engine.dispose()
+
+    orig_url = settings.DATABASE_URL
+    try:
+        settings.DATABASE_URL = async_url
+        assert await backend_start._needs_alembic_stamp() is True
+
+        cfg = AlembicConfig("alembic.ini")
+        cfg.set_main_option("sqlalchemy.url", async_url)
+        alembic_command.stamp(cfg, "head")
+
+        assert await backend_start._needs_alembic_stamp() is False
+    finally:
+        settings.DATABASE_URL = orig_url
+
+
+@pytest.mark.asyncio
+async def test_health_ready_quota_seed_and_ephemeral_disk_hydration():
+    await init_db()
+    from backend.main import app
+
+    # Verify default quota policies were seeded
+    async with AsyncSessionLocal() as db:
+        tiers = set((await db.execute(select(QuotaPolicy.tier))).scalars().all())
+        assert {"free", "pro", "enterprise"}.issubset(tiers)
+
+    uid = f"prod-ready-{uuid.uuid4().hex[:8]}"
+    async with AsyncSessionLocal() as db:
+        db.add(
+            User(
+                id=uid,
+                email=f"{uid}@example.com",
+                username=uid,
+                hashed_password=hash_password("Password123!"),
+                operating_mode="autonomous",
+            )
+        )
+        await db.commit()
+
+    token = create_access_token({"sub": uid, "email": f"{uid}@example.com"})
+    headers = {"Authorization": f"Bearer {token}"}
+
+    transport = ASGITransport(app=app)
+    pid = None
+    wdir = None
+    try:
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            h = await client.get("/api/health")
+            assert h.status_code == 200
+            assert h.json()["status"] == "healthy"
+
+            r = await client.get("/api/health/ready")
+            assert r.status_code == 200
+            assert r.json()["status"] == "ready"
+            assert r.json()["database"] == "ok"
+
+            cr = await client.post("/api/projects", json={"name": "Render Hydration App"}, headers=headers)
+            assert cr.status_code == 200
+            pid = cr.json()["project"]["id"]
+
+            b = await client.post(
+                f"/api/orchestrator/projects/{pid}/build",
+                json={"force_build": True, "use_ai": False},
+                headers=headers,
+            )
+            assert b.status_code == 200
+
+            wdir = WorkspaceBuilder.get_workspace_dir(pid, "Render Hydration App")
+            if wdir.exists():
+                shutil.rmtree(wdir)
+            assert not wdir.exists()
+
+            # 1. Orchestrator file list hydrates automatically from DB after disk wipe
+            files_res = await client.get(f"/api/orchestrator/projects/{pid}/files", headers=headers)
+            assert files_res.status_code == 200
+            assert files_res.json()["total"] > 0
+
+            # 2. Wipe again and verify ZIP download hydrates automatically
+            shutil.rmtree(wdir)
+            zip_res = await client.get(f"/api/projects/{pid}/download", headers=headers)
+            assert zip_res.status_code == 200
+            assert zip_res.headers.get("content-type") == "application/zip"
+
+            # 3. Wipe again and verify EditorPlan DB persistence across cleared _pending_plans
+            shutil.rmtree(wdir)
+            plan_res = await client.post(
+                f"/api/editor/projects/{pid}/plan",
+                json={"instruction": "Update primary accent styling"},
+                headers=headers,
+            )
+            assert plan_res.status_code == 200
+            plan_id = plan_res.json()["plan_id"]
+
+            async with AsyncSessionLocal() as db:
+                saved_plan = await db.get(EditorPlan, plan_id)
+                assert saved_plan is not None
+                assert saved_plan.project_id == pid
+
+            editor_router._pending_plans.clear()
+            apply_res = await client.post(
+                f"/api/editor/projects/{pid}/apply",
+                json={"plan_id": plan_id, "approved": True},
+                headers=headers,
+            )
+            assert apply_res.status_code == 200
+            assert apply_res.json()["success"] is True
+    finally:
+        if wdir and wdir.exists():
+            shutil.rmtree(wdir, ignore_errors=True)
+        async with AsyncSessionLocal() as db:
+            if pid:
+                await db.execute(delete(EditorPlan).where(EditorPlan.project_id == pid))
+                await db.execute(delete(ProjectFile).where(ProjectFile.project_id == pid))
+                await db.execute(delete(Project).where(Project.id == pid))
+            await db.execute(delete(AuditLog).where(AuditLog.user_id == uid))
+            await db.execute(delete(User).where(User.id == uid))
+            await db.commit()

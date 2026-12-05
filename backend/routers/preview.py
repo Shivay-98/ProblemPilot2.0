@@ -78,18 +78,9 @@ async def _get_authorized_project(project_id: str, user: User, db: AsyncSession)
 
 async def _hydrate_or_bootstrap_workspace(project: Project, db: AsyncSession, workspace_dir: Path) -> None:
     """Hydrate empty disk workspace from DB ProjectFile records or blueprint synthesizer."""
-    if workspace_dir.exists() and any(workspace_dir.iterdir()):
+    if await WorkspaceBuilder.hydrate_workspace_from_db(db, project.id, workspace_dir) > 0:
         return
-
-    files_res = await db.execute(select(ProjectFile).where(ProjectFile.project_id == project.id))
-    db_files = files_res.scalars().all()
-    if db_files:
-        workspace_dir.mkdir(parents=True, exist_ok=True)
-        for db_f in db_files:
-            f_path = (workspace_dir / db_f.path).resolve()
-            if str(f_path).startswith(str(workspace_dir.resolve())):
-                f_path.parent.mkdir(parents=True, exist_ok=True)
-                f_path.write_text(db_f.content, encoding="utf-8")
+    if workspace_dir.exists() and any(workspace_dir.iterdir()):
         return
 
     if project.blueprint:

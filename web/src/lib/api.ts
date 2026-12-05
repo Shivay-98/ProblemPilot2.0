@@ -14,7 +14,7 @@ import {
 } from '@/types';
 
 class ApiClient {
-  private baseUrl: string = '';
+  private baseUrl: string = (process.env.NEXT_PUBLIC_API_URL || '').replace(/\/+$/, '');
   private tokenKey: string = 'p2p_token';
   private userKey: string = 'p2p_user';
 
@@ -141,6 +141,17 @@ class ApiClient {
   async getMe(): Promise<User> {
     const data = await this.request<{ user?: User } & User>('/api/auth/me');
     return data.user || data;
+  }
+
+  async logout(): Promise<void> {
+    try {
+      await this.request('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear client state even if session already expired
+    } finally {
+      this.setToken(null);
+      this.setUser(null);
+    }
   }
 
   async updateSettings(settings: { operating_mode?: string; preferences?: Record<string, any> }) {

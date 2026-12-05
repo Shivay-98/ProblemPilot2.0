@@ -1,8 +1,9 @@
 """
-Problem2Project AI — Database Setup (Async SQLAlchemy + SQLite)
+Problem2Project AI — Database Setup (Async SQLAlchemy: PostgreSQL + SQLite)
 """
 import logging
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.orm import DeclarativeBase
 from backend.config import settings
@@ -13,7 +14,8 @@ logger = logging.getLogger(__name__)
 def normalize_database_url(raw_url: str) -> tuple[str, dict]:
     """
     Normalize DATABASE_URL for async SQLAlchemy drivers (aiosqlite / asyncpg).
-    Handles postgres://, postgresql://, and sslmode query args safely for asyncpg.
+    Handles postgres://, postgresql://, postgresql+psycopg2://, sqlite:///,
+    and sslmode/channel_binding query args safely for Neon & asyncpg.
     Returns (normalized_url, extra_connect_args).
     """
     url = (raw_url or "").strip()
@@ -21,19 +23,30 @@ def normalize_database_url(raw_url: str) -> tuple[str, dict]:
         url = "postgresql+asyncpg://" + url[len("postgres://"):]
     elif url.startswith("postgresql://"):
         url = "postgresql+asyncpg://" + url[len("postgresql://"):]
+    elif url.startswith("postgresql+psycopg2://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql+psycopg2://"):]
+    elif url.startswith("sqlite:///") and not url.startswith("sqlite+aiosqlite:///"):
+        url = "sqlite+aiosqlite:///" + url[len("sqlite:///"):]
 
     extra_connect_args: dict = {}
-    if url.startswith("postgresql+asyncpg://") and "?" in url:
-        parsed = urlparse(url)
-        qs = parse_qs(parsed.query, keep_blank_values=True)
-        sslmode_vals = qs.pop("sslmode", None)
-        qs.pop("channel_binding", None)  # asyncpg does not accept libpq's channel_binding kwarg
-        if sslmode_vals:
-            mode = sslmode_vals[0].lower()
-            if mode in ("require", "verify-ca", "verify-full"):
-                extra_connect_args["ssl"] = "require"
-        new_query = urlencode({k: v[0] for k, v in qs.items()})
-        url = urlunparse(parsed._replace(query=new_query))
+    if url.startswith("postgresql+asyncpg://"):
+        if "?" in url:
+            parsed = urlparse(url)
+            qs = parse_qs(parsed.query, keep_blank_values=True)
+            sslmode_vals = qs.pop("sslmode", None)
+            qs.pop("channel_binding", None)  # asyncpg does not accept libpq's channel_binding kwarg
+            if sslmode_vals:
+                mode = sslmode_vals[0].lower()
+                if mode in ("require", "verify-ca", "verify-full"):
+                    extra_connect_args["ssl"] = "require"
+                elif mode == "disable":
+                    extra_connect_args["ssl"] = False
+            new_query = urlencode({k: v[0] for k, v in qs.items()})
+            url = urlunparse(parsed._replace(query=new_query))
+        if settings.DATABASE_SSL is True and "ssl" not in extra_connect_args:
+            extra_connect_args["ssl"] = "require"
+        elif settings.DATABASE_SSL is False:
+            extra_connect_args["ssl"] = False
     return url, extra_connect_args
 
 
@@ -53,8 +66,9 @@ if is_sqlite:
     engine_kwargs["connect_args"] = {"check_same_thread": False}
 else:
     engine_kwargs["pool_pre_ping"] = True
-    engine_kwargs["pool_size"] = 5
-    engine_kwargs["max_overflow"] = 10
+    engine_kwargs["pool_recycle"] = settings.DATABASE_POOL_RECYCLE
+    engine_kwargs["pool_size"] = settings.DATABASE_POOL_SIZE
+    engine_kwargs["max_overflow"] = settings.DATABASE_MAX_OVERFLOW
     if pg_connect_args:
         engine_kwargs["connect_args"] = pg_connect_args
 
@@ -89,10 +103,25 @@ async def get_db() -> AsyncSession:
             await session.close()
 
 
+async def seed_default_quota_policies(session: AsyncSession) -> None:
+    """Ensure default tier quota policies (free, pro, enterprise) exist idempotently."""
+    from backend.models.usage import QuotaPolicy
+    from backend.services.quota_service import DEFAULT_TIER_LIMITS
+
+    existing_tiers = set((await session.execute(select(QuotaPolicy.tier))).scalars().all())
+    added = False
+    for tier_name, limits in DEFAULT_TIER_LIMITS.items():
+        if tier_name not in existing_tiers:
+            session.add(QuotaPolicy(tier=tier_name, **limits))
+            added = True
+    if added:
+        await session.commit()
+
+
 async def init_db():
-    """Create all tables, migrate schema additions, and seed default workspace user on startup."""
+    """Create all tables, migrate schema additions, and seed default quota policies on startup."""
     async with engine.begin() as conn:
-        from backend.models import user, project, research, approval, audit, deployment, benchmark, usage  # noqa
+        import backend.models  # noqa: F401
         await conn.run_sync(Base.metadata.create_all)
 
         # Automatic lightweight schema migration for existing SQLite databases
@@ -180,3 +209,6 @@ async def init_db():
                 raise
 
         await conn.run_sync(_migrate_schema)
+
+    async with AsyncSessionLocal() as session:
+        await seed_default_quota_policies(session)

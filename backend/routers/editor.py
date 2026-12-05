@@ -21,7 +21,7 @@ from sqlalchemy import select
 from backend.database import get_db
 from backend.routers.auth import get_user_from_token
 from backend.models.user import User
-from backend.models.project import Project, ProjectFile
+from backend.models.project import Project, ProjectFile, EditorPlan
 from backend.models.audit import AuditLog
 from backend.services.workspace_builder import WorkspaceBuilder
 from backend.services.iterative_engine import change_planner, code_modification_engine
@@ -230,25 +230,7 @@ async def _hydrate_workspace_if_empty(
     project_id: str,
     workspace_dir: Path,
 ) -> None:
-    if workspace_dir.exists() and any(code_modification_engine.iter_workspace_files(workspace_dir)):
-        return
-    res = await db.execute(select(ProjectFile).where(ProjectFile.project_id == project_id))
-    db_files = res.scalars().all()
-    if not db_files:
-        return
-    workspace_dir.mkdir(parents=True, exist_ok=True)
-    resolved_root = workspace_dir.resolve()
-    for pf in db_files:
-        rel_clean = (pf.path or "").replace("\\", "/").lstrip("./")
-        if not rel_clean or ".." in PurePosixPath(rel_clean).parts:
-            continue
-        dest = (resolved_root / rel_clean).resolve()
-        try:
-            dest.relative_to(resolved_root)
-        except ValueError:
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(pf.content or "", encoding="utf-8")
+    await WorkspaceBuilder.hydrate_workspace_from_db(db, project_id, workspace_dir)
 
 
 async def _reload_preview_if_running(
@@ -716,6 +698,15 @@ async def plan_project_change(
     )
 
     _pending_plans[plan["plan_id"]] = plan
+    db.add(EditorPlan(
+        id=plan["plan_id"],
+        project_id=project.id,
+        owner_id=user.id,
+        instruction=payload.instruction,
+        status="pending_approval",
+        plan_data=plan,
+    ))
+    await db.commit()
     return plan
 
 
@@ -735,10 +726,22 @@ async def apply_project_change(
     workspace_dir = WorkspaceBuilder.get_workspace_dir(project.id, project.name)
     await _hydrate_workspace_if_empty(db, project.id, workspace_dir)
 
+    db_plan_res = await db.execute(
+        select(EditorPlan).where(
+            EditorPlan.id == payload.plan_id,
+            EditorPlan.project_id == project.id,
+            EditorPlan.owner_id == user.id,
+        )
+    )
+    db_plan = db_plan_res.scalar_one_or_none()
+
     # 1. Handle user rejection
     if not payload.approved:
         if payload.plan_id in _pending_plans:
             _pending_plans[payload.plan_id]["status"] = "rejected"
+        if db_plan:
+            db_plan.status = "rejected"
+            await db.commit()
         return {
             "success": True,
             "status": "rejected",
@@ -747,8 +750,8 @@ async def apply_project_change(
             "files_created": [],
         }
 
-    # 2. Retrieve plan
-    plan = payload.plan or _pending_plans.get(payload.plan_id)
+    # 2. Retrieve plan from request, cache, or persisted database row
+    plan = payload.plan or _pending_plans.get(payload.plan_id) or (db_plan.plan_data if db_plan else None)
     if not plan:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -769,6 +772,9 @@ async def apply_project_change(
 
     if payload.plan_id in _pending_plans:
         _pending_plans[payload.plan_id]["status"] = "applied"
+    if db_plan:
+        db_plan.status = "applied"
+        await db.commit()
 
     return result
 
