@@ -7,7 +7,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from backend.config import settings
-from backend.database import Base, normalize_database_url
+from backend.database import Base, normalize_database_url, get_migration_database_url
 import backend.models  # noqa: F401  # Register all ORM models on Base.metadata
 
 config = context.config
@@ -20,7 +20,10 @@ target_metadata = Base.metadata
 
 def _get_url_and_connect_args():
     cli_url = config.get_main_option("sqlalchemy.url")
-    raw_url = cli_url or settings.DATABASE_URL
+    if cli_url:
+        raw_url = get_migration_database_url(cli_url, allow_env_override=False)
+    else:
+        raw_url = get_migration_database_url(settings.DATABASE_URL, allow_env_override=True)
     return normalize_database_url(raw_url)
 
 

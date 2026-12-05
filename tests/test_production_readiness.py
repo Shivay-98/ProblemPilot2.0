@@ -1,6 +1,8 @@
 """
 Production Readiness Verification Tests (Render Backend + Vercel Frontend + Neon PostgreSQL).
 """
+import json
+import os
 import shutil
 import uuid
 from pathlib import Path
@@ -12,12 +14,22 @@ from alembic.config import Config as AlembicConfig
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import create_engine, inspect, select, delete
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.schema import CreateTable
 
 import backend.models  # noqa: F401
 from backend.config import Settings, _FALLBACK_SECRET
-from backend.database import AsyncSessionLocal, Base, init_db, normalize_database_url
+from backend.database import (
+    AsyncSessionLocal,
+    Base,
+    _pg_json_serializer,
+    get_migration_database_url,
+    init_db,
+    normalize_database_url,
+    safe_db_str,
+)
 from backend.middleware.rate_limiter import RateLimiterMiddleware
+from backend.models.approval import Approval, WorkflowState
 from backend.models.audit import AuditLog
 from backend.models.project import EditorPlan, Project, ProjectFile
 from backend.models.usage import QuotaPolicy
@@ -262,14 +274,101 @@ async def test_health_ready_quota_seed_and_ephemeral_disk_hydration():
             )
             assert apply_res.status_code == 200
             assert apply_res.json()["success"] is True
+
+            # 4. Deleting project cleanly removes child EditorPlan / ProjectFile / WorkflowState (FK-safe on PostgreSQL)
+            del_res = await client.delete(f"/api/projects/{pid}", headers=headers)
+            assert del_res.status_code == 200
+            pid = None
     finally:
         if wdir and wdir.exists():
             shutil.rmtree(wdir, ignore_errors=True)
         async with AsyncSessionLocal() as db:
             if pid:
+                await db.execute(delete(Approval).where(Approval.project_id == pid))
                 await db.execute(delete(EditorPlan).where(EditorPlan.project_id == pid))
                 await db.execute(delete(ProjectFile).where(ProjectFile.project_id == pid))
                 await db.execute(delete(Project).where(Project.id == pid))
+            await db.execute(delete(WorkflowState).where(WorkflowState.owner_id == uid))
             await db.execute(delete(AuditLog).where(AuditLog.user_id == uid))
             await db.execute(delete(User).where(User.id == uid))
             await db.commit()
+
+
+def test_neon_pooler_and_migration_url_hardening():
+    pooler_url = (
+        "postgresql://user:pass@ep-cool-rain-123-pooler.us-east-2.aws.neon.tech/neondb"
+        "?sslmode=require&channel_binding=require"
+    )
+    norm_url, connect_args = normalize_database_url(pooler_url)
+    assert norm_url == "postgresql+asyncpg://user:pass@ep-cool-rain-123-pooler.us-east-2.aws.neon.tech/neondb"
+    assert connect_args.get("ssl") == "require"
+    assert connect_args.get("statement_cache_size") == 0
+
+    direct = get_migration_database_url(pooler_url, allow_env_override=False)
+    assert "-pooler." not in direct
+    assert "@ep-cool-rain-123.us-east-2.aws.neon.tech/neondb" in direct
+
+    with patch.dict(os.environ, {"DIRECT_DATABASE_URL": "postgresql://direct.host/db"}):
+        assert get_migration_database_url(pooler_url, allow_env_override=True) == "postgresql://direct.host/db"
+        assert get_migration_database_url("sqlite+aiosqlite:///tmp.db", allow_env_override=False) == "sqlite+aiosqlite:///tmp.db"
+
+    pgb_url, pgb_args = normalize_database_url("postgres://u:p@custom.pgbouncer.internal:6432/db?pgbouncer=true")
+    assert pgb_url == "postgresql+asyncpg://u:p@custom.pgbouncer.internal:6432/db"
+    assert pgb_args.get("statement_cache_size") == 0
+
+
+def test_safe_db_str_and_pg_json_serializer():
+    assert safe_db_str(None) == ""
+    assert safe_db_str(None, default=None) is None
+    assert safe_db_str("abc\x00def\x00", 5) == "abcde"
+    assert safe_db_str("x" * 400, 300) == "x" * 300
+
+    payload = {
+        "score": float("nan"),
+        "inf": float("inf"),
+        "text": "hello\x00world",
+        "nested": [1.0, float("-inf"), "ok\x00"],
+    }
+    encoded = _pg_json_serializer(payload)
+    decoded = json.loads(encoded)
+    assert decoded["score"] is None
+    assert decoded["inf"] is None
+    assert decoded["text"] == "helloworld"
+    assert decoded["nested"] == [1.0, None, "ok"]
+
+
+@pytest.mark.asyncio
+async def test_register_integrity_error_returns_409_and_handler_exposes_error_type():
+    await init_db()
+    from backend.main import app, sqlalchemy_exception_handler
+
+    uid = f"race-{uuid.uuid4().hex[:8]}"
+    transport = ASGITransport(app=app)
+
+    with patch(
+        "sqlalchemy.ext.asyncio.AsyncSession.commit",
+        side_effect=IntegrityError("INSERT INTO users", {}, Exception("duplicate key")),
+    ):
+        async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+            resp = await client.post(
+                "/api/auth/register",
+                json={
+                    "email": f"{uid}@example.com",
+                    "username": uid,
+                    "password": "Password123!",
+                    "full_name": "Race Condition User",
+                },
+            )
+            assert resp.status_code == 409
+            assert "already registered" in resp.json()["detail"]
+
+    # Verify global SQLAlchemy handler preserves code/detail and adds safe error_type
+    from starlette.requests import Request
+    fake_req = Request({"type": "http", "method": "POST", "path": "/api/test", "headers": []})
+    err_resp = await sqlalchemy_exception_handler(fake_req, OperationalError("SELECT 1", {}, Exception("conn drop")))
+    assert err_resp.status_code == 500
+    body = json.loads(err_resp.body.decode("utf-8"))
+    assert body["code"] == "DATABASE_ERROR"
+    assert body["error_type"] == "OperationalError"
+    assert body["detail"] == "A database operation failed cleanly and was rolled back. Please retry."
+

@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from backend.config import settings
+from backend.database import safe_db_str
 from backend.models.user import User
 from backend.models.project import Project, ProjectFile
 from backend.models.research import ResearchSession, ProblemCandidate, ResearchSource
@@ -56,9 +57,9 @@ class AgentOrchestrator:
         intent = self.research_agent.parse_user_prompt(prompt)
         session = ResearchSession(
             owner_id=user.id,
-            query=prompt,
-            domain=intent.get("domain", ""),
-            geography=intent.get("geography", ""),
+            query=safe_db_str(prompt),
+            domain=safe_db_str(intent.get("domain"), 200),
+            geography=safe_db_str(intent.get("geography"), 200),
             status="searching",
         )
         db.add(session)
@@ -75,14 +76,14 @@ class AgentOrchestrator:
         for s in research_data.get("sources", []):
             source = ResearchSource(
                 session_id=session.id,
-                url=s.get("url", ""),
-                title=s.get("title", ""),
-                publisher=s.get("publisher", ""),
-                snippet=s.get("snippet", ""),
-                full_text=s.get("full_text", ""),
-                relevance_score=s.get("relevance_score", 5.0),
-                reliability=s.get("reliability", "medium"),
-                source_type=s.get("source_type", "web"),
+                url=safe_db_str(s.get("url")),
+                title=safe_db_str(s.get("title")),
+                publisher=safe_db_str(s.get("publisher"), 300),
+                snippet=safe_db_str(s.get("snippet")),
+                full_text=safe_db_str(s.get("full_text")),
+                relevance_score=float(s.get("relevance_score") or 5.0),
+                reliability=safe_db_str(s.get("reliability"), 30, default="medium"),
+                source_type=safe_db_str(s.get("source_type"), 50, default="web"),
             )
             db.add(source)
 
@@ -93,18 +94,18 @@ class AgentOrchestrator:
 
         candidates = []
         for i, opp in enumerate(ranked_opps, 1):
-            scores = opp.get("scores", {})
+            scores = opp.get("scores") or {}
             prob = ProblemCandidate(
                 session_id=session.id,
-                title=opp.get("title", ""),
-                description=f"{opp.get('summary', '')}\n\nProposed Solution: {opp.get('proposed_solution', '')}",
-                affected_users=opp.get("affected_users", ""),
-                existing_solutions=opp.get("existing_solutions", ""),
-                solution_gaps=opp.get("key_differentiator", ""),
-                evidence_summary=f"Discovered across {len(opp.get('evidence_sources', []))} real-world sources and community discussions.",
+                title=safe_db_str(opp.get("title") or f"Opportunity {i}", 500),
+                description=safe_db_str(f"{opp.get('summary') or ''}\n\nProposed Solution: {opp.get('proposed_solution') or ''}"),
+                affected_users=safe_db_str(opp.get("affected_users")),
+                existing_solutions=safe_db_str(opp.get("existing_solutions")),
+                solution_gaps=safe_db_str(opp.get("key_differentiator")),
+                evidence_summary=safe_db_str(f"Discovered across {len(opp.get('evidence_sources') or [])} real-world sources and community discussions."),
                 claim_type="source_backed",
                 scores=scores,
-                overall_score=scores.get("overall_score", 7.5),
+                overall_score=float(scores.get("overall_score") or 7.5),
                 rank=i,
                 status="evaluated",
             )
@@ -170,18 +171,18 @@ class AgentOrchestrator:
                 old_c.status = "superseded"
 
             for i, opp in enumerate(new_opps, 1):
-                scores = opp.get("scores", {})
+                scores = opp.get("scores") or {}
                 prob = ProblemCandidate(
                     session_id=session_id,
-                    title=opp.get("title", f"Refined Opportunity {i}"),
-                    description=f"{opp.get('summary', '')}\n\nProposed Solution: {opp.get('proposed_solution', '')}",
-                    affected_users=opp.get("affected_users", "Engineering teams and founders"),
-                    existing_solutions=opp.get("existing_solutions", "Legacy fragmented tools or manual spreadsheets"),
-                    solution_gaps=opp.get("key_differentiator", "High-performance modular architecture"),
-                    evidence_summary=f"Refined via conversation: {feedback[:100]}",
+                    title=safe_db_str(opp.get("title") or f"Refined Opportunity {i}", 500),
+                    description=safe_db_str(f"{opp.get('summary') or ''}\n\nProposed Solution: {opp.get('proposed_solution') or ''}"),
+                    affected_users=safe_db_str(opp.get("affected_users") or "Engineering teams and founders"),
+                    existing_solutions=safe_db_str(opp.get("existing_solutions") or "Legacy fragmented tools or manual spreadsheets"),
+                    solution_gaps=safe_db_str(opp.get("key_differentiator") or "High-performance modular architecture"),
+                    evidence_summary=safe_db_str(f"Refined via conversation: {(feedback or '')[:100]}"),
                     claim_type="source_backed",
                     scores=scores,
-                    overall_score=scores.get("overall_score", 8.0),
+                    overall_score=float(scores.get("overall_score") or 8.0),
                     rank=i,
                     status="evaluated",
                 )

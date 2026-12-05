@@ -11,7 +11,7 @@ from sqlalchemy.orm import selectinload
 from pydantic import BaseModel, Field
 
 from typing import Optional, List, Dict, Any
-from backend.database import get_db
+from backend.database import get_db, safe_db_str
 from backend.routers.auth import get_user_from_token, get_optional_user
 from backend.models.user import User
 from backend.models.research import ResearchSession, ResearchSource, ProblemCandidate, ResearchReport
@@ -91,12 +91,12 @@ async def run_research_pipeline(session_id: str, query: str):
                 page = await fetch_page_content(sr["url"])
                 source = ResearchSource(
                     session_id=session_id,
-                    url=sr["url"],
-                    title=sr.get("title", page.get("title", "")),
-                    publisher=sr.get("publisher", ""),
-                    snippet=sr.get("snippet", ""),
-                    full_text=page.get("text", "")[:10000],
-                    publication_date=page.get("publication_date"),
+                    url=safe_db_str(sr.get("url")),
+                    title=safe_db_str(sr.get("title") or page.get("title")),
+                    publisher=safe_db_str(sr.get("publisher"), 300),
+                    snippet=safe_db_str(sr.get("snippet")),
+                    full_text=safe_db_str(page.get("text"), 10000),
+                    publication_date=safe_db_str(page.get("publication_date"), 50, default=None),
                     source_type="web",
                     reliability="unassessed",
                 )
@@ -148,18 +148,18 @@ async def run_research_pipeline(session_id: str, query: str):
 
                             problem = ProblemCandidate(
                                 session_id=session_id,
-                                title=p.get("title", f"Problem {i+1}"),
-                                description=p.get("description", ""),
-                                affected_users=p.get("affected_users", ""),
-                                existing_solutions=p.get("existing_solutions", ""),
-                                solution_gaps=p.get("solution_gaps", ""),
-                                evidence_summary=p.get("evidence_summary", ""),
-                                claim_type=p.get("claim_type", "inference"),
+                                title=safe_db_str(p.get("title") or f"Problem {i+1}", 500),
+                                description=safe_db_str(p.get("description")),
+                                affected_users=safe_db_str(p.get("affected_users")),
+                                existing_solutions=safe_db_str(p.get("existing_solutions")),
+                                solution_gaps=safe_db_str(p.get("solution_gaps")),
+                                evidence_summary=safe_db_str(p.get("evidence_summary")),
+                                claim_type=safe_db_str(p.get("claim_type"), 30, default="inference"),
                                 scores=scores,
-                                overall_score=round(overall, 2),
+                                overall_score=float(round(overall, 2)),
                                 score_weights=weights,
-                                evidence_gaps=p.get("evidence_gaps", []),
-                                contradictions=p.get("contradictions", []),
+                                evidence_gaps=p.get("evidence_gaps") or [],
+                                contradictions=p.get("contradictions") or [],
                                 source_ids=source_ids,
                                 rank=i + 1,
                                 status="evaluated",
@@ -172,7 +172,7 @@ async def run_research_pipeline(session_id: str, query: str):
                         problem = ProblemCandidate(
                             session_id=session_id,
                             title="AI analysis available (parsing failed)",
-                            description=ai_response[:2000],
+                            description=safe_db_str(ai_response, 2000),
                             claim_type="inference",
                             status="identified",
                             rank=1,
@@ -191,8 +191,9 @@ async def run_research_pipeline(session_id: str, query: str):
 
         except Exception as e:
             logger.error(f"Research pipeline failed: {e}", exc_info=True)
+            await db.rollback()
             session.status = "failed"
-            session.error_message = str(e)
+            session.error_message = safe_db_str(str(e))
             await db.commit()
 
 
@@ -210,18 +211,18 @@ async def create_research_session(
 
     session = ResearchSession(
         owner_id=user.id,
-        query=body.query,
-        domain=body.domain,
-        target_users=body.target_users,
-        geography=body.geography,
-        constraints=body.constraints,
+        query=safe_db_str(body.query),
+        domain=safe_db_str(body.domain, 200),
+        target_users=safe_db_str(body.target_users),
+        geography=safe_db_str(body.geography, 200),
+        constraints=safe_db_str(body.constraints),
         status="pending",
     )
     db.add(session)
 
     log = AuditLog(
         user_id=user.id, action="start_research", category="research",
-        description=f"Research started: {body.query}",
+        description=safe_db_str(f"Research started: {body.query}"),
     )
     db.add(log)
     await db.commit()
@@ -414,8 +415,8 @@ async def execute_live_research_pipeline(
             session.current_step = "extracting"
             session.step_message = f"Retrieved {len(sources_data)} sources. Extracting evidence, authors, and dates..."
             session.used_live_search = used_live
-            session.search_provider = provider_name
-            session.search_mode = search_mode
+            session.search_provider = safe_db_str(provider_name, 50, default=None)
+            session.search_mode = safe_db_str(search_mode, 30, default="auto")
             session.providers_attempted = evidence.get("providers_attempted", [])
             session.providers_diagnostics = evidence.get("providers_diagnostics", {})
             session.failover_occurred = evidence.get("failover_occurred", False)
@@ -425,21 +426,21 @@ async def execute_live_research_pipeline(
             for s in sources_data:
                 src = ResearchSource(
                     session_id=session.id,
-                    url=s.get("url", ""),
-                    title=s.get("title", ""),
-                    publisher=s.get("publisher", ""),
-                    snippet=s.get("snippet", ""),
-                    raw_snippet=s.get("raw_snippet", s.get("snippet", "")),
-                    full_text=s.get("full_text", "")[:4000],
-                    publication_date=s.get("publication_date"),
-                    source_type=s.get("source_type", "web"),
-                    reliability=s.get("reliability", "medium"),
-                    provider=s.get("provider", "unknown"),
-                    is_live=s.get("is_live", False),
-                    content_extracted=s.get("content_extracted", False),
-                    retrieval_status=s.get("retrieval_status", "success"),
-                    extraction_error=s.get("extraction_error"),
-                    supporting_passage=s.get("supporting_passage", ""),
+                    url=safe_db_str(s.get("url")),
+                    title=safe_db_str(s.get("title")),
+                    publisher=safe_db_str(s.get("publisher"), 300),
+                    snippet=safe_db_str(s.get("snippet")),
+                    raw_snippet=safe_db_str(s.get("raw_snippet") if s.get("raw_snippet") is not None else s.get("snippet")),
+                    full_text=safe_db_str(s.get("full_text"), 4000),
+                    publication_date=safe_db_str(s.get("publication_date"), 50, default=None),
+                    source_type=safe_db_str(s.get("source_type"), 50, default="web"),
+                    reliability=safe_db_str(s.get("reliability"), 30, default="medium"),
+                    provider=safe_db_str(s.get("provider"), 50, default="unknown"),
+                    is_live=bool(s.get("is_live", False)),
+                    content_extracted=bool(s.get("content_extracted", False)),
+                    retrieval_status=safe_db_str(s.get("retrieval_status"), 30, default="success"),
+                    extraction_error=safe_db_str(s.get("extraction_error"), default=None),
+                    supporting_passage=safe_db_str(s.get("supporting_passage")),
                 )
                 db.add(src)
                 source_records.append(src)
@@ -474,45 +475,47 @@ async def execute_live_research_pipeline(
             report_record = ResearchReport(
                 session_id=session.id,
                 owner_id=user_id,
-                title=report_dict.get("title", f"Report: {query}"),
-                executive_summary=report_dict.get("executive_summary", ""),
-                problem_landscape=report_dict.get("problem_landscape", {}),
-                target_audience=report_dict.get("target_audience", {}),
-                customer_pain_points=report_dict.get("customer_pain_points", []),
-                competitor_analysis=report_dict.get("competitor_analysis", []),
-                competitor_pricing=report_dict.get("competitor_pricing", {}),
-                market_trends=report_dict.get("market_trends", []),
-                identified_opportunities=report_dict.get("identified_opportunities", []),
-                opportunity_scores=report_dict.get("opportunity_scores", {}),
-                risks_and_limitations=report_dict.get("risks_and_limitations", []),
-                actionable_recommendations=report_dict.get("actionable_recommendations", []),
-                final_conclusion=report_dict.get("final_conclusion", ""),
-                sources=report_dict.get("sources", []),
-                evidence_sufficiency=report_dict.get("evidence_sufficiency", "moderate"),
+                title=safe_db_str(report_dict.get("title") or f"Report: {query}", 500),
+                executive_summary=safe_db_str(report_dict.get("executive_summary")),
+                problem_landscape=report_dict.get("problem_landscape") or {},
+                target_audience=report_dict.get("target_audience") or {},
+                customer_pain_points=report_dict.get("customer_pain_points") or [],
+                competitor_analysis=report_dict.get("competitor_analysis") or [],
+                competitor_pricing=report_dict.get("competitor_pricing") or {},
+                market_trends=report_dict.get("market_trends") or [],
+                identified_opportunities=report_dict.get("identified_opportunities") or [],
+                opportunity_scores=report_dict.get("opportunity_scores") or {},
+                risks_and_limitations=report_dict.get("risks_and_limitations") or [],
+                actionable_recommendations=report_dict.get("actionable_recommendations") or [],
+                final_conclusion=safe_db_str(report_dict.get("final_conclusion")),
+                sources=report_dict.get("sources") or [],
+                evidence_sufficiency=safe_db_str(report_dict.get("evidence_sufficiency"), 30, default="moderate"),
                 used_live_search=used_live,
-                search_provider=provider_name,
-                search_mode=report_dict.get("search_mode", search_mode),
-                providers_diagnostics=evidence.get("providers_diagnostics", {}),
-                supporting_passages=report_dict.get("supporting_passages", {}),
-                contradictions=report_dict.get("contradictions", []),
+                search_provider=safe_db_str(provider_name, 50, default=None),
+                search_mode=safe_db_str(report_dict.get("search_mode") or search_mode, 30, default="auto"),
+                providers_diagnostics=evidence.get("providers_diagnostics") or {},
+                supporting_passages=report_dict.get("supporting_passages") or {},
+                contradictions=report_dict.get("contradictions") or [],
                 report_data=report_dict,
             )
             db.add(report_record)
 
             source_ids = [s.id for s in source_records]
-            for i, opp in enumerate(report_dict.get("identified_opportunities", []), 1):
-                scores = report_dict.get("opportunity_scores", {})
+            primary_segment = safe_db_str((report_dict.get("target_audience") or {}).get("primary_segment"))
+            exec_summary = safe_db_str(report_dict.get("executive_summary"))
+            scores = report_dict.get("opportunity_scores") or {}
+            for i, opp in enumerate(report_dict.get("identified_opportunities") or [], 1):
                 cand = ProblemCandidate(
                     session_id=session.id,
-                    title=opp.get("title", f"Opportunity {i}"),
-                    description=f"{opp.get('underserved_need', '')}\n\nProposed Solution: {opp.get('proposed_solution', '')}",
-                    affected_users=report_dict.get("target_audience", {}).get("primary_segment", ""),
-                    existing_solutions=opp.get("why_existing_fail", ""),
-                    solution_gaps=opp.get("underserved_need", ""),
-                    evidence_summary=report_dict.get("executive_summary", ""),
+                    title=safe_db_str(opp.get("title") or f"Opportunity {i}", 500),
+                    description=safe_db_str(f"{opp.get('underserved_need') or ''}\n\nProposed Solution: {opp.get('proposed_solution') or ''}"),
+                    affected_users=primary_segment,
+                    existing_solutions=safe_db_str(opp.get("why_existing_fail")),
+                    solution_gaps=safe_db_str(opp.get("underserved_need")),
+                    evidence_summary=exec_summary,
                     claim_type="source_backed" if sources_data else "hypothesis",
-                    scores=scores.get("dimensions", {}),
-                    overall_score=scores.get("overall_score", 7.5),
+                    scores=scores.get("dimensions") or {},
+                    overall_score=float(scores.get("overall_score") or 7.5),
                     source_ids=source_ids,
                     rank=i,
                     status="evaluated",
@@ -529,18 +532,19 @@ async def execute_live_research_pipeline(
                 user_id=user_id,
                 action="validate_opportunity",
                 category="research",
-                description=f"Opportunity validation completed: {query} ({len(sources_data)} sources)",
+                description=safe_db_str(f"Opportunity validation completed: {query} ({len(sources_data)} sources)"),
             )
             db.add(log)
             await db.commit()
 
         except Exception as e:
             logger.error(f"Error in research pipeline execution for session {session_id}: {e}", exc_info=True)
+            await db.rollback()
             session.status = "failed"
             session.progress_pct = 100
             session.current_step = "failed"
-            session.error_message = str(e)
-            session.step_message = f"Research pipeline encountered an error: {e}"
+            session.error_message = safe_db_str(str(e))
+            session.step_message = safe_db_str(f"Research pipeline encountered an error: {e}")
             await db.commit()
 
 
@@ -562,11 +566,11 @@ async def validate_opportunity(
 
     session = ResearchSession(
         owner_id=user.id,
-        query=body.query,
-        domain=body.domain or "",
-        target_users=body.target_users or "",
-        geography=body.geography or "",
-        constraints=body.constraints or "",
+        query=safe_db_str(body.query),
+        domain=safe_db_str(body.domain, 200),
+        target_users=safe_db_str(body.target_users),
+        geography=safe_db_str(body.geography, 200),
+        constraints=safe_db_str(body.constraints),
         status="queued",
         progress_pct=5,
         current_step="queued",
@@ -882,23 +886,24 @@ async def convert_report_to_project(
             "timeline": step_item.get("timeline", "Sprint 1"),
         })
 
+    safe_proj_title = safe_db_str(proj_title, 100)
     project = Project(
         owner_id=user.id,
-        name=proj_title[:100],
-        description=proj_desc,
+        name=safe_proj_title,
+        description=safe_db_str(proj_desc),
         problem_id=selected_cand.id if selected_cand else None,
         research_report_id=report.id,
         status="created",
         current_stage="architect",
         blueprint=blueprint,
-        tech_stack=blueprint.get("tech_stack", {}),
+        tech_stack=blueprint.get("tech_stack") or {},
         tasks=initial_tasks,
     )
     db.add(project)
 
     log = AuditLog(
         user_id=user.id, action="create_project_from_research", category="projects",
-        description=f"Created project '{proj_title}' from research report {report.id}",
+        description=safe_db_str(f"Created project '{safe_proj_title}' from research report {report.id}"),
     )
     db.add(log)
     await db.commit()

@@ -6,10 +6,11 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, Field
 from typing import Optional, Any, Dict
 
-from backend.database import get_db
+from backend.database import get_db, safe_db_str
 from backend.security import (
     hash_password,
     verify_password,
@@ -163,14 +164,16 @@ async def register(body: RegisterRequest, response: Response, db: AsyncSession =
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=409, detail="Email or username already registered")
 
-    display_name = (body.full_name or body.name or body.username).strip()
+    display_name = safe_db_str((body.full_name or body.name or body.username).strip(), 255)
+    clean_username = safe_db_str(body.username.strip(), 100)
+    clean_email_db = safe_db_str(clean_email, 255)
 
     import uuid
     user_id = str(uuid.uuid4())
     user = User(
         id=user_id,
-        email=clean_email,
-        username=body.username.strip(),
+        email=clean_email_db,
+        username=clean_username,
         hashed_password=hash_password(body.password),
         full_name=display_name,
         operating_mode="hybrid",
@@ -182,11 +185,15 @@ async def register(body: RegisterRequest, response: Response, db: AsyncSession =
         user_id=user_id,
         action="register",
         category="auth",
-        description=f"User registered: {user.username}",
+        description=safe_db_str(f"User registered: {clean_username}"),
     )
     db.add(log)
 
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(status_code=409, detail="Email or username already registered")
     await db.refresh(user)
 
     token = create_access_token({"sub": user.id})
@@ -204,7 +211,7 @@ async def login(body: LoginRequest, request: Request, response: Response, db: As
     result = await db.execute(select(User).where(User.email == clean_email))
     user = result.scalar_one_or_none()
 
-    client_ip = request.client.host if request.client else None
+    client_ip = safe_db_str(request.client.host if request.client else None, 50, default=None)
 
     if not user or not verify_password(body.password, user.hashed_password):
         # Audit failed login attempt without violating users.id FK when user does not exist
@@ -213,7 +220,7 @@ async def login(body: LoginRequest, request: Request, response: Response, db: As
                 user_id=user.id,
                 action="auth.failure",
                 category="auth",
-                description=f"Failed login attempt for email '{clean_email}'",
+                description=safe_db_str(f"Failed login attempt for email '{clean_email}'"),
                 status="failure",
                 ip_address=client_ip,
             )
@@ -231,7 +238,7 @@ async def login(body: LoginRequest, request: Request, response: Response, db: As
         user_id=user.id,
         action="auth.login",
         category="auth",
-        description=f"User logged in: {user.username}",
+        description=safe_db_str(f"User logged in: {user.username}"),
         status="success",
         ip_address=client_ip,
     )
@@ -264,9 +271,9 @@ async def logout(
         user_id=user.id,
         action="auth.logout",
         category="auth",
-        description=f"User logged out: {user.username}",
+        description=safe_db_str(f"User logged out: {user.username}"),
         status="success",
-        ip_address=request.client.host if request.client else None,
+        ip_address=safe_db_str(request.client.host if request.client else None, 50, default=None),
     ))
     await db.commit()
 

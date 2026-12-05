@@ -140,12 +140,14 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 @app.exception_handler(SQLAlchemyError)
 async def sqlalchemy_exception_handler(request: Request, exc: SQLAlchemyError):
-    logger.error("Unhandled database error on %s %s: %s", request.method, request.url.path, exc, exc_info=True)
+    err_type = type(exc).__name__
+    logger.error("Unhandled database error (%s) on %s %s: %s", err_type, request.method, request.url.path, exc, exc_info=True)
     return JSONResponse(
         status_code=500,
         content={
             "detail": "A database operation failed cleanly and was rolled back. Please retry.",
             "error": "Database operation failed",
+            "error_type": err_type,
             "code": "DATABASE_ERROR",
             "recoverable": True,
         },

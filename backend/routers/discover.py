@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from pydantic import BaseModel, Field
 
-from backend.database import get_db
+from backend.database import get_db, safe_db_str
 from backend.routers.auth import get_user_from_token
 from backend.models.user import User
 from backend.models.research import ResearchSession, ResearchSource, ProblemCandidate
@@ -67,15 +67,15 @@ def _populate_candidates_from_ds(db, session_id: str, ds_opportunities: list, so
 
         problem = ProblemCandidate(
             session_id=session_id,
-            title=opp.get("title", f"Identified Opportunity {i+1}"),
-            description=f"{opp.get('problem_statement', '')}\n\nSuggested Solution: {p_potential.get('suggested_solution', '')}",
-            affected_users=p_potential.get("target_audience", "Developers and technical teams"),
+            title=safe_db_str(opp.get("title") or f"Identified Opportunity {i+1}", 500),
+            description=safe_db_str(f"{opp.get('problem_statement') or ''}\n\nSuggested Solution: {p_potential.get('suggested_solution') or ''}"),
+            affected_users=safe_db_str(p_potential.get("target_audience") or "Developers and technical teams"),
             existing_solutions="Manual workarounds, spreadsheets, or legacy fragmented tools",
             solution_gaps="Lacks automation, modern UX, or specialized workflows",
-            evidence_summary=f"Discovered on {opp.get('platform', 'web')} ({opp.get('subreddit') or 'general'}). Source URL: {opp.get('source_url', '')}",
+            evidence_summary=safe_db_str(f"Discovered on {opp.get('platform') or 'web'} ({opp.get('subreddit') or 'general'}). Source URL: {opp.get('source_url') or ''}"),
             claim_type="source_backed",
             scores=scores,
-            overall_score=round(overall, 2),
+            overall_score=float(round(overall, 2)),
             score_weights=weights,
             evidence_gaps=["User interviews recommended to confirm pricing tolerance"],
             contradictions=[],
@@ -110,7 +110,7 @@ async def run_discovery_pipeline(session_id: str, query: str, platforms: list, s
             # Step 2: Save sources into database permanently for data retention
             session.status = "analyzing"
             session.used_live_search = True
-            session.search_provider = ",".join(scraped["platforms_queried"])
+            session.search_provider = safe_db_str(",".join(scraped["platforms_queried"]), 50)
             await db.commit()
 
             all_items = []
@@ -118,21 +118,21 @@ async def run_discovery_pipeline(session_id: str, query: str, platforms: list, s
                 for item in items:
                     source = ResearchSource(
                         session_id=session_id,
-                        url=item.get("url", ""),
-                        title=item.get("title", ""),
-                        publisher=f"{platform} — {item.get('author', 'unknown')}",
-                        snippet=item.get("content", "")[:500],
-                        full_text=item.get("content", ""),
-                        source_type=platform,
-                        reliability="high" if item.get("score", 0) > 10 else "medium",
-                        relevance_score=float(item.get("score", 0)),
+                        url=safe_db_str(item.get("url")),
+                        title=safe_db_str(item.get("title")),
+                        publisher=safe_db_str(f"{platform} — {item.get('author') or 'unknown'}", 300),
+                        snippet=safe_db_str(item.get("content"), 500),
+                        full_text=safe_db_str(item.get("content")),
+                        source_type=safe_db_str(platform, 50, default="web"),
+                        reliability="high" if (item.get("score") or 0) > 10 else "medium",
+                        relevance_score=float(item.get("score") or 0),
                         key_findings=json.dumps({
                             "platform": platform,
-                            "score": item.get("score", 0),
-                            "comments": item.get("num_comments", item.get("comments_count", 0)),
-                            "subreddit": item.get("subreddit", ""),
-                            "tags": item.get("tags", []),
-                        }),
+                            "score": item.get("score") or 0,
+                            "comments": item.get("num_comments", item.get("comments_count", 0)) or 0,
+                            "subreddit": item.get("subreddit") or "",
+                            "tags": item.get("tags") or [],
+                        }, allow_nan=False, default=str),
                     )
                     db.add(source)
                     all_items.append(item)
@@ -200,18 +200,18 @@ Return ONLY a valid JSON array of objects with:
 
                         problem = ProblemCandidate(
                             session_id=session_id,
-                            title=p.get("title", f"Problem {i+1}"),
-                            description=p.get("description", ""),
-                            affected_users=p.get("affected_users", ""),
-                            existing_solutions=p.get("existing_solutions", ""),
-                            solution_gaps=p.get("solution_gaps", ""),
-                            evidence_summary=p.get("evidence_summary", ""),
-                            claim_type=p.get("claim_type", "source_backed"),
+                            title=safe_db_str(p.get("title") or f"Problem {i+1}", 500),
+                            description=safe_db_str(p.get("description")),
+                            affected_users=safe_db_str(p.get("affected_users")),
+                            existing_solutions=safe_db_str(p.get("existing_solutions")),
+                            solution_gaps=safe_db_str(p.get("solution_gaps")),
+                            evidence_summary=safe_db_str(p.get("evidence_summary")),
+                            claim_type=safe_db_str(p.get("claim_type"), 30, default="source_backed"),
                             scores=scores,
-                            overall_score=round(overall, 2),
+                            overall_score=float(round(overall, 2)),
                             score_weights=weights,
-                            evidence_gaps=p.get("evidence_gaps", []),
-                            contradictions=p.get("contradictions", []),
+                            evidence_gaps=p.get("evidence_gaps") or [],
+                            contradictions=p.get("contradictions") or [],
                             source_ids=source_ids[:20],
                             rank=i + 1,
                             status="evaluated",
@@ -227,13 +227,14 @@ Return ONLY a valid JSON array of objects with:
             session.status = "completed"
             session.completed_at = datetime.now(timezone.utc)
             if scraped["errors"]:
-                session.error_message = "; ".join(scraped["errors"])
+                session.error_message = safe_db_str("; ".join(scraped["errors"]))
             await db.commit()
 
         except Exception as e:
             logger.error(f"Discovery pipeline failed: {e}", exc_info=True)
+            await db.rollback()
             session.status = "failed"
-            session.error_message = str(e)
+            session.error_message = safe_db_str(str(e))
             await db.commit()
 
 
@@ -253,16 +254,16 @@ async def discover_problems(
     """
     session = ResearchSession(
         owner_id=user.id,
-        query=body.query,
-        domain=body.domain,
-        geography=body.geography,
+        query=safe_db_str(body.query),
+        domain=safe_db_str(body.domain, 200),
+        geography=safe_db_str(body.geography, 200),
         status="pending",
     )
     db.add(session)
 
     log = AuditLog(
         user_id=user.id, action="start_discovery", category="research",
-        description=f"Discovery started: {body.query} on {', '.join(body.platforms)}",
+        description=safe_db_str(f"Discovery started: {body.query} on {', '.join(body.platforms)}"),
     )
     db.add(log)
     await db.commit()

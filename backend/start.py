@@ -12,7 +12,7 @@ from sqlalchemy import inspect
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from backend.config import settings
-from backend.database import normalize_database_url
+from backend.database import normalize_database_url, get_migration_database_url
 
 logging.basicConfig(
     level=logging.INFO,
@@ -23,7 +23,10 @@ logger = logging.getLogger("backend.start")
 
 async def _needs_alembic_stamp() -> bool:
     """Return True when tables already exist without an alembic_version table."""
-    raw_url = settings.DATABASE_URL or f"sqlite+aiosqlite:///{(settings.DATA_DIR / 'problem2project.db').as_posix()}"
+    raw_url = (
+        get_migration_database_url(settings.DATABASE_URL, allow_env_override=True)
+        or f"sqlite+aiosqlite:///{(settings.DATA_DIR / 'problem2project.db').as_posix()}"
+    )
     db_url, connect_args = normalize_database_url(raw_url)
     engine = create_async_engine(db_url, connect_args=connect_args)
     try:
